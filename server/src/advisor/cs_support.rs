@@ -30,7 +30,7 @@
 //!
 //! | # | 入力 | 条件 | 呼び出す関数 | 出力 |
 //! |---|------|------|--------------|------|
-//! | 1 | `identity`/`schema`/`manual_schema` | 常に | [`crate::harness::Harness::begin`] | `RequestContext`(失敗時 `Err` を伝播) |
+//! | 1 | `principal`/`schema`/`manual_schema` | 常に | `Harness::begin_service` | `RequestContext`(失敗時 `Err` を伝播) |
 //! | 2 | `message` | 常に(evaluate より前の質問側ゲート) | [`crate::harness::Harness::product_allowlist`] → `ProductAllowlist::first_out_of_scope_token` | Some なら `product_gate::build_out_of_scope_reply` + `Harness::record_out_of_scope_case` → [`SupportReplyKind::OutOfScope`] で早期return |
 //! | 3 | `case_id` の conv state | `case_id` あり かつ `awaiting_time_pref == true` | [`crate::harness::time_pref::extract_time_preference`] → [`crate::harness::time_pref::handle_time_pref`] | `TimePrefAction::Reply` なら [`SupportReplyKind::TimePref`] で早期return。`PassToEvaluate`、または抽出失敗(`note_time_pref_extraction_failure`)は下へ続行 |
 //! | 4 | `history`/`case_id` | 常に | [`is_continuation`](自前実装、`api.rs::is_continuation` と同契約) | `bool` |
@@ -46,6 +46,7 @@
 //! | 11 | 上記の結果 | 常に | [`crate::harness::Harness::record_conversation_turn`](5秒 timeout、失敗は warn のみで応答は止めない) | [`SupportReplyOutcome`] |
 
 use crate::config::{ApiConfig, ManualSchemaKind};
+use crate::harness::authn::ServicePrincipal;
 use crate::harness::decision::{self, AnswerDecision};
 use crate::harness::product_gate::{self, ProductAllowlist};
 use crate::harness::reply::ReplyHistoryTurn;
@@ -55,7 +56,6 @@ use crate::harness::{
     UnknownCaseIdPolicy,
 };
 use crate::mcp::ToolService;
-use crate::oauth::VerifiedIdentity;
 use std::time::Duration;
 
 /// `record_conversation_turn` の完了を待つ上限。`api.rs::CONVERSATION_TURN_WRITE_TIMEOUT` と
@@ -118,7 +118,7 @@ pub struct SupportReplyOutcome {
 ///
 /// project registry(`AppConfig.projects` の `project_id` 引き当て)は一切介さない(design doc
 /// §13.1 のとおり、呼び出し元がサポート専用に組み立てた `Harness` / `schema` を直接渡す設計)。
-/// `harness.begin(identity, schema, manual_schema)` を直接呼ぶ。
+/// `harness.begin_service(principal, schema, manual_schema)` を直接呼ぶ。
 ///
 /// エラー(`Harness::begin` / `product_allowlist` / `evaluate` / `load_conv_state` /
 /// `save_conv_state` の失敗)はそのまま `Err` として呼び出し元へ伝播する。CS 側 HTTP ハンドラが
@@ -129,7 +129,7 @@ pub async fn run_support_turn(
     harness: &Harness,
     tools: &ToolService,
     api_cfg: &ApiConfig,
-    identity: &VerifiedIdentity,
+    principal: ServicePrincipal,
     schema: &str,
     manual_schema: ManualSchemaKind,
     message: &str,
@@ -137,7 +137,7 @@ pub async fn run_support_turn(
     case_id: Option<&str>,
     end_user_id: Option<&str>,
 ) -> anyhow::Result<SupportReplyOutcome> {
-    let ctx = harness.begin(identity, schema, manual_schema)?;
+    let ctx = harness.begin_service(principal, schema, manual_schema)?;
     let request_id = ctx.request_id.clone();
 
     // フロー表 #2: 質問側ゲート(evaluate() より前、LLM 不使用)。
@@ -338,12 +338,12 @@ pub async fn run_support_turn(
 /// (CLAUDE.md: エラーをログも吐かずに握りつぶすことを禁止。warn は必ず出す)。
 pub async fn peek_conv_state(
     harness: &Harness,
-    identity: &VerifiedIdentity,
+    principal: ServicePrincipal,
     schema: &str,
     manual_schema: ManualSchemaKind,
     case_id: &str,
 ) -> bool {
-    let ctx = match harness.begin(identity, schema, manual_schema) {
+    let ctx = match harness.begin_service(principal, schema, manual_schema) {
         Ok(ctx) => ctx,
         Err(err) => {
             tracing::warn!(
@@ -929,13 +929,6 @@ mod tests {
         }
     }
 
-    fn test_identity() -> VerifiedIdentity {
-        VerifiedIdentity {
-            sub: "cs-support-test-sub".to_string(),
-            email: "cs-support-test@sivira.co".to_string(),
-        }
-    }
-
     fn default_api_config() -> ApiConfig {
         ApiConfig {
             enabled: true,
@@ -966,13 +959,12 @@ mod tests {
         let harness = test_harness(vec!["ADC-V724"]);
         let tools = test_tool_service();
         let api_cfg = default_api_config();
-        let identity = test_identity();
 
         let outcome = run_support_turn(
             &harness,
             &tools,
             &api_cfg,
-            &identity,
+            ServicePrincipal::HomesecAnswerApi,
             TEST_SCHEMA,
             ManualSchemaKind::default(),
             "ADC-V999は使えますか",
@@ -1007,13 +999,12 @@ mod tests {
         let harness = test_harness(vec!["ADC-V724"]);
         let tools = test_tool_service();
         let api_cfg = default_api_config();
-        let identity = test_identity();
 
         let result = run_support_turn(
             &harness,
             &tools,
             &api_cfg,
-            &identity,
+            ServicePrincipal::HomesecAnswerApi,
             TEST_SCHEMA,
             ManualSchemaKind::default(),
             "ADC-V724の録画が見られません",
@@ -1542,11 +1533,10 @@ mod tests {
         // `knowledge: None` の harness では `load_conv_state` が必ず `Err` になる
         // (`Harness::knowledge()` が `self.knowledge.as_ref().ok_or_else(...)`)。
         let harness = test_harness(vec!["ADC-V724"]);
-        let identity = test_identity();
 
         let (continuing, logs) = crate::test_support::capture_logs_async(peek_conv_state(
             &harness,
-            &identity,
+            ServicePrincipal::HomesecAnswerApi,
             TEST_SCHEMA,
             ManualSchemaKind::default(),
             "case-1",
@@ -1569,11 +1559,10 @@ mod tests {
         // `harness.begin` は authenticator の allowed_schemas に無い schema を渡すと失敗する
         // (`Authenticator::new(vec![TEST_SCHEMA])` は TEST_SCHEMA 以外を許可しない)。
         let harness = test_harness(vec!["ADC-V724"]);
-        let identity = test_identity();
 
         let (continuing, logs) = crate::test_support::capture_logs_async(peek_conv_state(
             &harness,
-            &identity,
+            ServicePrincipal::HomesecAnswerApi,
             "no-such-schema",
             ManualSchemaKind::default(),
             "case-1",

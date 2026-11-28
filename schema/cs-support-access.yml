@@ -1,0 +1,13 @@
+name: cs-support-access
+version: 1
+min_compatible: 1
+description: "Google actor grants for CS projects."
+
+nodes:
+  GoogleActor:
+    attributes:
+      actor_id: { type: string, required: true }
+      project_schema: { type: string, required: true }
+      role: { type: string, required: true }
+
+edges: {}

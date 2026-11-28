@@ -243,6 +243,8 @@ async fn main() -> Result<()> {
     for project in config.projects.iter() {
         let auth_state = AuthState {
             verifier: verifier.clone(),
+            store: harness.store()?.clone(),
+            schema: project.schema.clone(),
             // advisor は `.well-known/oauth-protected-resource` を公開しない(MCP endpoint を
             // 持たないため)。この値は 401 応答の `WWW-Authenticate: Bearer resource_metadata=…`
             // にしか使われず、admin-ui は GIS で直接サインインするためこの discovery

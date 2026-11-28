@@ -285,6 +285,8 @@ async fn main() -> Result<()> {
 
         let auth_state = cs_support_mcp::oauth::middleware::AuthState {
             verifier: verifier.clone(),
+            store: harness.store()?.clone(),
+            schema: project.schema.clone(),
             resource_metadata_url: format!(
                 "https://{public_host}/.well-known/oauth-protected-resource/{}/mcp",
                 project.project_id

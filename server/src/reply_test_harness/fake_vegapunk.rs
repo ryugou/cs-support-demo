@@ -64,6 +64,10 @@ impl GraphStore {
         );
     }
 
+    pub(crate) fn remove_node(&self, node_id: &str) -> Option<NodeRecord> {
+        self.lock().nodes.remove(node_id)
+    }
+
     pub(crate) fn upsert_edge(&self, from_id: &str, to_id: &str, edge_type: &str) {
         self.lock().edges.insert(EdgeKey {
             from_id: from_id.to_string(),

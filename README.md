@@ -115,10 +115,7 @@ redirect_uri の許可リスト（`is_acceptable_redirect_uri`）で行う。
 リクエスト経路の tokeninfo 照会（キャッシュ TTL 分の遅延あり）とリフレッシュ中継の両方が
 拒否に変わる。
 
-> **失われた保証**: 旧実装のアクセストークンは `aud` に project_id を持ち、
-> `/{project_id}/mcp` ごとに束縛されていた。Google 発行のトークンにはこの束縛を載せられない
-> ため、**ある project 向けに取得したトークンは全 project の endpoint で通る**。
-> project を増やす前に認可境界そのものを設計し直すこと。
+Google のトークンには CS の project ID が含まれません。管理 API と MCP はリクエストごとに、ルートに対応する schema の担当者登録を検証します。
 
 #### 状態の持ち方と署名鍵
 
@@ -202,11 +199,9 @@ Google が `expires_in` を返さなかった場合は、寿命不明のまま�
 > 持たないため**再利用を検出しても既発行トークンを取り消せない**。できるのは 2 回目以降の
 > 交換を拒否するところまで。解消には外部ストアが要る。
 
-#### トークンの project 束縛（RFC 8707）
+#### プロジェクトと担当者の認可
 
-アクセストークンは発行時に `aud`（project_id）へ束縛され、`/{project_id}/mcp` の
-ミドルウェアが**完全一致**を検証する。署名鍵は全 project で共有されるため、この照合が
-ある project 向けのトークンが他 project で通ることを防いでいる唯一の境界である。
+Google のアクセストークンは OAuth クライアント宛てです。CS は Google の安定したユーザー ID（`sub`）とプロジェクトの schema を使い、既存の vegapunk の担当者名簿を照合します。
 
 `/oauth/authorize` は RFC 8707 の `resource` パラメータ（`https://{public_host}/{project_id}/mcp`）
 を受け取る。**`resource` が指定されない場合、config の project が 1 件のときに限り
@@ -214,16 +209,7 @@ Google が `expires_in` を返さなかった場合は、寿命不明のまま�
 すなわち **project を 2 件目以降に増やすと、`resource` を送らないクライアントは
 authorize に失敗するようになる**（起動時に警告ログを 1 回出す）。
 
-> **警告:** 現状は検証済み Google アカウントで認証さえ通れば、突合表を経由せず
-> 無条件で `Role::Supervisor` として扱われる（`server/src/harness/authn.rs`
-> `Authenticator::lookup_by_identity`）。`add_known_resolution` を含む全操作が
-> Google アカウントを持つ任意のユーザーから実行可能であり、actor 突合表の
-> DB 実装が完了するまでアクセス制御としては不十分。
->
-> さらに Google OAuth 同意画面は 2026-07-21 に **External（本番公開）** へ切替済みで、
-> テストユーザによる制限は無い。したがって上記「任意のユーザー」の母集団は
-> sivira.co 内部ではなく**全世界の任意の Google アカウント**である。
-> 詳細は `specs/production-cs-mcp.md` の「AuthN 現状」節を参照。
+社内・社外とも、名簿に登録した Google アカウントだけが管理 API と MCP を利用できます。担当者訂正には `supervisor` または `admin` が必要です。削除は次のリクエストから有効です。[担当者の登録・変更・削除](specs/production-cs-mcp.md#google-担当者の登録変更削除)
 
 JWT HS256 の共有鍵検証や config `[[actors]]` / `[auth] default_actor` による
 role 導出は**撤去済みの旧方式**（commit 1809b8e / e90ef59 で撤去）であり、

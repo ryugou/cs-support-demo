@@ -1,3 +1,7 @@
+mod actor;
+
+pub(crate) use actor::ACTOR_SCHEMA;
+
 use crate::harness::rules::{
     Binding, EscalationRule, Grade, HearingContract, KnownResolution, ProhibitedDomain, RootCause,
     SourceAuthority,
@@ -755,6 +759,7 @@ fn known_resolutions_from_nodes(
 }
 
 /// PunkRecord（vegapunk）を材料ストアとして読み書きする層。判定は載せない（I4）。
+#[derive(Clone)]
 pub struct KnowledgeStore {
     client: Arc<VegapunkClient>,
 }

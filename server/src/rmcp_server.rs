@@ -404,36 +404,22 @@ impl CsSupportRmcpServer {
             .ok_or_else(|| ErrorData::internal_error("manual store not configured", None))
     }
 
-    /// 全 tool の共通入口。認証 → scope 強制 → RequestContext（S1-1 前半）。
-    /// identity は axum の Google OAuth ミドルウェア（`oauth::middleware::require_google_auth`）が
-    /// 検証済みで `http::request::Parts` の extensions に注入している
-    /// （`oauth::VerifiedIdentity`。安定した `sub` + 認証時点の email）。
-    /// ここに値が無いのはミドルウェアの配線漏れ・構成ミスであり、fail closed で拒否する。
     fn begin(&self, extensions: &rmcp::model::Extensions) -> Result<RequestContext, ErrorData> {
-        let identity = extensions
+        let actor = extensions
             .get::<http::request::Parts>()
-            .and_then(|parts| parts.extensions.get::<crate::oauth::VerifiedIdentity>())
-            .cloned();
-        let identity = identity.ok_or_else(|| {
-            tracing::warn!(
-                reason = "missing_verified_identity",
-                "auth rejected at begin"
-            );
-            ErrorData::invalid_request("unauthenticated".to_string(), None)
-        })?;
-        self.harness
-            .begin(&identity, &self.schema, self.manual_schema)
-            .map_err(|err| {
-                // allowlist 外 / scope 外の拒否は無音にしない。sub / email は actor 識別に
-                // 必要な監査情報でありログ可（token 本体ではない）。token は絶対にログしない。
+            .and_then(|parts| parts.extensions.get::<crate::harness::authn::Actor>())
+            .ok_or_else(|| {
                 tracing::warn!(
-                    reason = "unregistered_or_unscoped",
-                    sub = %identity.sub,
-                    email = %identity.email,
-                    error = %err,
-                    "authorization denied"
+                    reason = "missing_verified_identity",
+                    "auth rejected at begin"
                 );
-                ErrorData::invalid_request(err.to_string(), None)
+                ErrorData::invalid_request("unauthenticated", None)
+            })?;
+        self.harness
+            .begin(actor, &self.schema, self.manual_schema)
+            .map_err(|_| {
+                tracing::warn!(reason = "unregistered_or_unscoped", "authorization denied");
+                ErrorData::invalid_request("access denied", None)
             })
     }
 

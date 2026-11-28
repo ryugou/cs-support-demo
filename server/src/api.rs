@@ -11,6 +11,7 @@
 
 use crate::config::AppConfig;
 use crate::harness::adopt_product_references_for_extraction_mode;
+use crate::harness::authn::ServicePrincipal;
 use crate::harness::case_switch;
 use crate::harness::decision::{self, AnswerDecision};
 use crate::harness::extraction::{self, TurnExtraction};
@@ -25,7 +26,6 @@ use crate::harness::{
     RequestContext,
 };
 use crate::mcp::ToolService;
-use crate::oauth::VerifiedIdentity;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -1209,20 +1209,6 @@ pub fn classify_evaluate_error(err: &anyhow::Error) -> (StatusCode, &'static str
     }
 }
 
-/// `/api/reply` が `harness.begin()` に渡す固定のサービス principal（design doc §3）。
-///
-/// このルートは Google OAuth を経由しない（`CS_SUPPORT_ANSWER_API_KEY` の定数時間比較の
-/// み）。したがって個々の呼び出し元（LINE 利用者等）を Google identity として突合する材料が
-/// 無く、監査 actor は「answer-api 経由の呼び出しである」ことだけを表す固定値にする。
-/// `sub` は `authn::Authenticator::lookup_by_identity` が `ACTOR_ID_PREFIX` を前置して
-/// actor id を作るため、ここでは前置前の値を渡す。
-fn service_principal() -> VerifiedIdentity {
-    VerifiedIdentity {
-        sub: "service:answer-api".to_string(),
-        email: "answer-api@cs-support.internal".to_string(),
-    }
-}
-
 /// `ok_reply_response` が `record_conversation_turn` の完了を待つ上限。この定数を独立させて
 /// いるのは、直前に別関数のための doc コメント段落を置くと rustdoc がその段落をこの定数の
 /// 説明として扱ってしまうため（Issue #31 reviewer 指摘 W-3: 旧配置では
@@ -1705,11 +1691,11 @@ async fn reply_handler(
         })
         .collect();
 
-    let identity = service_principal();
-    let ctx = match state
-        .harness
-        .begin(&identity, &project.schema, project.manual_schema)
-    {
+    let ctx = match state.harness.begin_service(
+        ServicePrincipal::AnswerApi,
+        &project.schema,
+        project.manual_schema,
+    ) {
         Ok(ctx) => ctx,
         Err(err) => {
             tracing::error!(
@@ -6358,14 +6344,10 @@ fallback_reply_text = "担当者が確認のうえご連絡します"
     /// `ok_reply_response` の直接テスト向けに、`test_api_state` と同じ schema (`TEST_SCHEMA`)
     /// で `RequestContext` を組み立てる。
     fn test_request_context(state: &ApiState) -> RequestContext {
-        let identity = crate::oauth::VerifiedIdentity {
-            sub: "ok-reply-response-test-sub".to_string(),
-            email: "ok-reply-response-test@sivira.co".to_string(),
-        };
         state
             .harness
-            .begin(
-                &identity,
+            .begin_service(
+                ServicePrincipal::AnswerApi,
                 TEST_SCHEMA,
                 crate::config::ManualSchemaKind::default(),
             )

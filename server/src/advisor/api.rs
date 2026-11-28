@@ -21,12 +21,12 @@ use crate::advisor::quick_replies::{self, QuickReplyItem};
 use crate::advisor::understand::{self, ConditionKey};
 use crate::api::{authorize, validate, HistoryEntry, HistoryRole, ReplyRequest};
 use crate::config::AppConfig;
+use crate::harness::authn::ServicePrincipal;
 use crate::harness::egress::NgDictionary;
 use crate::harness::reply::{ReplyHistoryRole, ReplyHistoryTurn};
 use crate::harness::time_pref;
 use crate::harness::{CaseConvState, Harness};
 use crate::llm::AnthropicClient;
-use crate::oauth::VerifiedIdentity;
 use crate::vegapunk::VegapunkClient;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
@@ -119,16 +119,6 @@ pub fn advisor_api_router(state: AdvisorApiState) -> Router {
     Router::new()
         .route("/{project_id}/api/reply", post(advisor_reply_handler))
         .with_state(state)
-}
-
-/// advisor が支える案件は監査主体を持たない固定の service identity として扱う
-/// （`crate::api::service_principal` と同じ発想。advisor は Google 認証を持たないため、
-/// `RequestContext.actor` は「advisor answer-api 経由の呼び出しである」ことだけを表す）。
-fn advisor_service_principal() -> VerifiedIdentity {
-    VerifiedIdentity {
-        sub: "service:homesec-answer-api".to_string(),
-        email: "homesec-answer-api@cs-support.internal".to_string(),
-    }
 }
 
 /// design doc §6 手順4「会話履歴の要約」の組み立て。`history` は時系列昇順（古い→新しい）で
@@ -512,7 +502,7 @@ fn convert_history_for_support(history: &[HistoryEntry]) -> Vec<ReplyHistoryTurn
 /// (呼び出し元 `advisor_reply_handler` が `support_turn_error_response` へ変換する)。
 async fn run_cs_support_mode_turn(
     state: &AdvisorApiState,
-    identity: &VerifiedIdentity,
+    principal: ServicePrincipal,
     message: &str,
     history: &[HistoryEntry],
     end_user_id: Option<&str>,
@@ -528,7 +518,7 @@ async fn run_cs_support_mode_turn(
         &state.support_harness,
         &state.support_tools,
         &state.config.api,
-        identity,
+        principal,
         &state.support_schema,
         state.support_manual_schema,
         message,
@@ -688,10 +678,10 @@ async fn advisor_reply_handler(
         return crate::api::error_response(StatusCode::BAD_REQUEST, "invalid_request", message);
     }
 
-    let identity = advisor_service_principal();
+    let principal = ServicePrincipal::HomesecAnswerApi;
     let ctx = match state
         .harness
-        .begin(&identity, &project.schema, project.manual_schema)
+        .begin_service(principal, &project.schema, project.manual_schema)
     {
         Ok(ctx) => ctx,
         Err(err) => {
@@ -804,7 +794,7 @@ async fn advisor_reply_handler(
             } else {
                 cs_support::peek_conv_state(
                     &state.support_harness,
-                    &identity,
+                    principal,
                     &state.support_schema,
                     state.support_manual_schema,
                     &advisor_attrs.support_case_id,
@@ -896,7 +886,7 @@ async fn advisor_reply_handler(
                 ),
                 AdvisorAction::SupportMode => match run_cs_support_mode_turn(
                     &state,
-                    &identity,
+                    principal,
                     &req.message,
                     history,
                     req.end_user_id.as_deref(),
@@ -2616,7 +2606,7 @@ clarify_max_turns = 3
         );
     }
 
-    /// `advisor_service_principal` / `advisor_test_harness` の schema と
+    /// `ServicePrincipal::HomesecAnswerApi` / `advisor_test_harness` の schema と
     /// `advisor_test_state` の project schema が一致していること(`Harness::begin` が
     /// `scope::resolve_scope` で弾かないこと)の前提を、`ManualSchemaKind` の parse も含めて
     /// 固定する回帰テスト。
@@ -2813,12 +2803,12 @@ clarify_max_turns = 3
         // run_support_turn が正しく state.support_schema("urtect")を渡していなければ
         // harness.begin の resolve_scope で Err になる。
         let state = support_mode_test_state("urtect", vec!["ADC-V724"]);
-        let identity = advisor_service_principal();
+        let principal = ServicePrincipal::HomesecAnswerApi;
         let mut attrs = base_advisor_attrs();
 
         let outcome = run_cs_support_mode_turn(
             &state,
-            &identity,
+            principal,
             "ADC-V999は使えますか",
             &[],
             None,
@@ -2833,13 +2823,13 @@ clarify_max_turns = 3
     #[tokio::test]
     async fn run_cs_support_mode_turn_passes_none_when_support_case_id_is_empty() {
         let state = support_mode_test_state("urtect", vec!["ADC-V724"]);
-        let identity = advisor_service_principal();
+        let principal = ServicePrincipal::HomesecAnswerApi;
         let mut attrs = base_advisor_attrs();
         assert_eq!(attrs.support_case_id, "", "precondition: no CS case yet");
 
         let outcome = run_cs_support_mode_turn(
             &state,
-            &identity,
+            principal,
             "ADC-V999は使えますか",
             &[],
             None,
@@ -2864,13 +2854,13 @@ clarify_max_turns = 3
     #[tokio::test]
     async fn run_cs_support_mode_turn_passes_some_when_support_case_id_is_present() {
         let state = support_mode_test_state("urtect", vec!["ADC-V724"]);
-        let identity = advisor_service_principal();
+        let principal = ServicePrincipal::HomesecAnswerApi;
         let mut attrs = base_advisor_attrs();
         attrs.support_case_id = "case-existing-abc".to_string();
 
         let outcome = run_cs_support_mode_turn(
             &state,
-            &identity,
+            principal,
             "ADC-V999は使えますか",
             &[],
             None,
@@ -2898,12 +2888,12 @@ clarify_max_turns = 3
         // 書き戻すこと。この harness は質問側ゲートで OutOfScope 短絡するので、期待値は
         // "support_out_of_scope"。
         let state = support_mode_test_state("urtect", vec!["ADC-V724"]);
-        let identity = advisor_service_principal();
+        let principal = ServicePrincipal::HomesecAnswerApi;
         let mut attrs = base_advisor_attrs();
 
         let outcome = run_cs_support_mode_turn(
             &state,
-            &identity,
+            principal,
             "ADC-V999は使えますか",
             &[],
             None,

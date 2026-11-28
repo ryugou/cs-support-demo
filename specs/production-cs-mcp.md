@@ -895,7 +895,7 @@ S1-9「残る確定事項（MCP 側）」および未決事項のうち、次を
   - **redirect_uri の許可リスト（confused deputy 対策、2026-07-22 改訂）**: `/oauth/register` は無認証で、redirect_uri を無制限に受理すると攻撃者が自分のクライアントを任意ホストの `redirect_uri` で登録し、本サービスを信頼する利用者を authorize URL へ誘導するだけで認可コードを自分側へ受け取れる（Google が見せる同意画面は本サービスに対するものであって、動的登録された下流クライアントの素性を示さない）。これを防ぐため、`is_acceptable_redirect_uri`（`server/src/oauth/authserver.rs`）が DCR 登録時点で redirect_uri をホストで絞る。`https` は `claude.ai` への**ホスト完全一致**でのみ許可し（`ends_with` のようなサフィックス一致にすると `evil-claude.ai` のような別ドメインが通るため使わない）、`http` は loopback（`localhost` / `127.0.0.1` / `[::1]`、ポートは任意）のみ許可、それ以外は拒否する。**一時期はこれを自前の同意画面（`/oauth/consent`）で塞いでいたが、許可リスト導入により配送先が閉じたため撤去した**（撤去理由・設計は `docs/superpowers/specs/2026-07-22-restrict-redirect-uri-design.md`）。`callback` は Google の identity 確定後、同意画面を経由せずその場で認可コードを発行してクライアントの `redirect_uri` へリダイレクトする。**注意**: このサーバから動的登録クライアントへのリダイレクト（2 段目）は、Google Cloud Console 側の redirect_uri 登録（`https://<host>/oauth/callback`、1 段目のみを守る）では一切守られない。守っているのは `is_acceptable_redirect_uri` のみ。
   - **ログインごとに Google の同意画面が出る（仕様）**: `prompt=consent` を常に付けるため既存同意済み利用者にも毎回出る。`access_type=offline` だけでは同意済み利用者に refresh_token が返らず、下記の失効伝播が成立しないため。運用者が「毎回出るのは故障」と誤解しないこと。
   - **上流失効の伝播とエラー分類**: `refresh_token` グラントは毎回 Google の token endpoint へ中継されるため、**Google が拒否すればこちらも拒否する**。中継に変わってもエラー分類は維持する —— fail closed の分類は **「失効したと確信できる場合だけ拒否する」**方針で決める。`invalid_grant` を返すと OAuth クライアントはリフレッシュトークンを破棄する＝利用者が再ログインを強いられるため、判断が非対称である。**`invalid_grant` を伴う 400 / 401 だけが `invalid_grant`**。**429 / 408 / 5xx / 到達不能 / 本文不正、および `invalid_client` 等を伴う 400 / 401（＝こちらの設定不備）、その他の 4xx はすべて `503`**（`Retry-After` が示されていればクライアントへ転送する。こちらでスリープして待つことはしない ―― `maxScale=1` のインスタンスを掴んだまま待つと、避けたい飽和を自分で起こすため）。**429 を失効として扱わないのが要点**で、扱うと Google の一時的な流量制限だけで利用者が一斉に再ログインさせられる。同様に `invalid_client` を失効と区別することで、`client_secret` の設定ミス 1 つで全利用者のセッションを壊さない。Google が refresh_token を返さなかった場合はクライアントにも refresh_token を渡さず access_token のみ返す（期限切れ後は再認可に落ちる）。Google が `expires_in` を返さなかった場合は短い値（600 秒）を仮定して申告する（長く仮定すると「切れているのに使い続けて 401」になるため、早めのリフレッシュに倒す）。`expires_in` は認可コードの発行から token 交換までの滞留分を差し引いてクライアントへ返す。
-  - **警告: トークンに project 束縛は無い（自前トークン廃止に伴う縮退）**: 旧実装のアクセストークンは `aud` に project_id を持ち、`/{project_id}/mcp` のミドルウェアが完全一致を検証していた。Google 発行のトークンにはこちらの project_id を載せられないため、**この境界は失われている**。すなわち **ある project 向けに取得したトークンは、このサーバの全 project の endpoint で通る**。RFC 8707 の `resource` は `/oauth/authorize` と `/oauth/token` で「設定済み project を指しているか」の入力検証にしか使っていない。**`resource` 未指定時は config の project が 1 件のときのみ許し、2 件以上なら `invalid_target` で拒否する** —— したがって project を 2 件目以降に増やすと `resource` が必須になり、送らない既存クライアントは authorize に失敗する（起動時に警告ログを 1 回出す）。ただし `resource` を送ってもテナント分離にはならないため、**project を増やす前に認可境界そのものを設計し直すこと**。
+  - Google のアクセストークンは OAuth クライアント宛てです。`resource` は設定済み project の入力検証に使います。project が複数の場合は指定が必須です。管理 API と MCP では別途、リクエスト先の schema に対する担当者登録を毎回照合します。
   - **state も単回使用にする**: `Blob::State` は `jti` を持ち、`callback` の入口（**Google を叩く前**）で消費する。`/oauth/register` も `/oauth/authorize` も無認証なので、state が再利用可能だと、認証情報を持たない相手が有効な state を 1 つ入手するだけで `callback?state=<有効>&code=<任意>` を `STATE_TTL_SECS`（600 秒）にわたり任意レートで送り、**こちらから Google の token endpoint への外向きリクエストを無制限に発生させられる**。結果として (a) Google がこの OAuth クライアントをレート制限すれば、失効伝播の要である上流照会が他人の濫用で止まる（上流キャッシュで塞いだのと同じ状態が、クレデンシャル不要のより低いコストで成立する）、(b) `maxScale=1` かつ外向き timeout 5 秒のため、少数の並行 callback でインスタンスを飽和させ MCP endpoint ごと停止させられる。Google がエラーを返した経路でも state は消費する（フローが終了しているため再利用させる理由が無い）。
   - **単回使用の担保は best-effort**: 使用済み state・認可コードの jti 集合はプロセスメモリにのみ持つ。`maxScale=1` によりプロセス生存中の再利用は確実に弾けるが、コンテナ再起動をまたぐと弾けない。残存窓はコードの寿命 60 秒に限られ、かつコードは PKCE の `code_verifier` に束縛されるため、すり抜けても正規クライアント以外は交換できない。**使用済み記録は「記録時刻 + 固定窓」ではなく、そのブロブ自身の `exp` まで保持する**。固定窓（旧実装は `CODE_TTL_SECS` = 60 秒）だと、それより寿命の長かった旧・自前同意ブロブ（`/oauth/consent` ごと撤去済み。当時の寿命は 300 秒）が t=60..300 の窓で再利用でき、しかも消費は `action` 判定より前に行われるため**一度「拒否」した同意をブラウザバックして承認に覆せた**。ブロブ自身の `exp` を保持することで、TTL の異なる種別が増えてもこの不整合は再発しない。**OAuth 2.1 への非準拠点（意図的）**: OAuth 2.1 は認可コードの再利用を検出した際、そのコード由来の発行済みトークンを失効させることを求めるが、トークンが署名付きの自己完結値で台帳も失効リストも持たないため、**再利用を検出しても既発行トークンを取り消せない**。できるのは 2 回目以降の交換を拒否するところまでで、緩和はコードの寿命 60 秒と PKCE 束縛に限られる。**自前トークンを廃止した現在、この非準拠は Google 側の問題になっている**（発行主体が Google なので、失効も Google 側でしか行えない）。解消には外部ストアが要る。
   - **DCR は登録の合計サイズにも上限（2KB）を課す**。件数（10）と 1 件あたりの長さ（2048）だけでは、登録が client_id（base64 で約 1.35 倍）→ 封緘 state（さらに約 1.35 倍）と二重に増幅されて authorize URL に載る経路を制御できない。実測で合計 4KB の登録は authorize URL を 9399 バイトまで押し上げ、実用的な上限（おおむね 8KB）を超えて**そのクライアントのログインが恒久的に失敗する**。登録時点で弾き、原因が authorize のリダイレクト先で初めて現れる事態を避ける。
@@ -904,12 +904,34 @@ S1-9「残る確定事項（MCP 側）」および未決事項のうち、次を
   - **クライアント登録の期限は authorize とリフレッシュの両方で検証する**。上流トークンは不透明で期限も分からないため、こちらが課せる期限はクライアント登録の有効期限（90 日）だけになった。`authorize` にだけ課していると、登録失効後もそのクライアントが Google のリフレッシュを中継させ続けられる。
   - **`authorize` の入力検証**: `code_challenge` は S256 の形（base64url 43 文字・パディング無し）を入口で検証する。`state` は 1 KiB を上限とする（署名対象ブロブとリダイレクト URL のクエリに載るため）。
   - **DCR 登録には 90 日の有効期限がある**（`Blob::Client` の `iat` を検証）。登録簿を持たないステートレス設計では個別失効ができないため、期限で自然に切れるようにしている。claude.ai は再登録で回復する。`redirect_uris` は 10 件・1 件あたり 2048 文字、`client_name` は 256 文字を上限とする。
-  - **リクエスト経路の Bearer 検証はネットワーク非依存の署名検証**に変わった（`server/src/oauth/middleware.rs`）。Google tokeninfo 照会（`GoogleTokenVerifier`）は `/oauth/callback` での identity 確定（aud 完全一致・`email_verified == "true"`・安定した `sub` の必須化）にのみ使う。
-  - **この変更は AuthN の配管のみで、AuthZ は一切変わっていない**。下記の「無条件 supervisor」はそのまま残っている。
-- **actor 突合のホワイトリストは廃止済み**（`server/src/harness/authn.rs`）。config `[[actors]]` による email ホワイトリスト、およびその後継として一時導入された `[default_actor]` フォールバック（commit aa9e3d8）も同じ理由で revert 済み（commit e90ef59）。config と DB の二重の正本を避けるため、config 側にホワイトリスト相当を足す実装は再度行わない。
-- **`Authenticator::lookup_by_identity` は突合を一切行わず、任意の検証済み email を無条件に `Role::Supervisor` かつ config 全 project の `allowed_schemas` で `Actor` に解決する**（`server/src/harness/authn.rs`）。supervisor は `add_known_resolution` 等の権限ゲート（`Harness::admit_known_resolution`、`server/src/harness/mod.rs`）を無条件に通過する。
-- **Google OAuth 同意画面は 2026-07-21 に External（本番公開）へ切替済み**。テストユーザ登録による制限は外れているため、認証到達可能な母集団は sivira.co 内部ではなく **全世界の任意の Google アカウント**である。下記の「無条件 supervisor」と組み合わせて読むこと ―― 片方だけではリスクの規模を誤る。
-- **actor 突合表の DB 移行は未実装**。現状の歯止めは「Google 認証を通過したか」のみであり、実質的なアクセス制御は無い ―― 言い換えると、現状は Google アカウントで認証さえ通れば誰でも supervisor 権限の全操作（`add_known_resolution` を含む）が可能であり、実質的な認可（誰が何をできるか）は「Google 認証を通過したか」以上には絞られていない。`Authenticator::lookup_by_identity`（同ファイル doc comment に「DB 実装時の差し替え seam」と明記）を DB 参照に差し替えるまで、本番運用でのアクセス制御としては不十分と扱うこと。
+  - リクエスト時の Google Bearer は `GoogleTokenVerifier` が検証します。対象 OAuth クライアント、検証済みメール、安定した主体 ID（`sub`）を確認します。認証を通過した利用者の役割は担当者名簿で決まります。
+
+#### Google 担当者の登録・変更・削除
+
+管理 API（`/{project_id}/admin/api` と単一 project 時の `/admin/api`）と `/{project_id}/mcp` は、既存の vegapunk 上の `cs-support-access` を毎回読みます。管理画面の静的ファイルには担当者・案件データを含めません。社外の Google アカウントも同じ手順で個別に登録できます。
+
+1. 初回は運用管理者が vegapunk の `CreateSchema` に `name=cs-support-access` と `schemaYaml`（リポジトリの `schema/cs-support-access.yml` の全文）を渡します。CS 実行用の接続からこの schema の `QueryNodes` が許可されていることを確認します。名簿の書き込みは信頼する運用管理者に限ります。CS の管理 API や MCP に名簿の編集機能はありません。
+2. 対象者の Google ログインで検証した `sub` を本人と照合し、対象 project の `[[projects]].schema` と役割を決めます。過去のメールアドレスから `sub` を推定しません。管理画面の閲覧担当は `operator`、訂正を承認する担当者は `supervisor`、管理者は `admin` です。
+3. `UpsertNodes` で下記のノードを登録します。役割の変更時にも同じ ID を使います。対象者のメールアドレスや Google トークンを名簿に保存する必要はありません。
+
+```json
+{
+  "nodes": [{
+    "id": "cs-support-access:gen1:GoogleActor:<project_schema>/<google_sub>",
+    "type": "GoogleActor",
+    "attributes": [
+      {"key": "actor_id", "value": "google-sub:<google_sub>"},
+      {"key": "project_schema", "value": "<project_schema>"},
+      {"key": "role", "value": "<operator|supervisor|admin>"}
+    ]
+  }]
+}
+```
+
+4. 利用終了時は `DeleteNodes` の `ids` に登録時の ID を渡します。ロール変更・削除後は同じログインの次のリクエストで確認できます。削除後、または別 project だけに登録した担当者からの `GET /{project_id}/admin/api/threads` は 403 です。
+5. 外部に公開する前に、登録済み担当者の閲覧、未登録者の 403、閲覧担当の訂正の 403 を確認します。名簿の読み取り障害、登録の重複、役割の欠落・不正では 503 を返します。無効な Google トークンや未ログインは 401 です。公開後も担当者登録の追加・削除に CS の再デプロイは不要です。
+
+`cs-support-access` は業務用 project の schema として指定できません。LINE 等の回答 API は従来の API キーと固定のサービス主体で動作します。
 
 ### OAuth AS の残存リスク（2026-07-21、意識的に受容したもの）
 
@@ -956,7 +978,7 @@ S1-9「残る確定事項（MCP 側）」および未決事項のうち、次を
 
 ### 本番運用時の課題（デモでは保留）
 
-- **actor 突合表の DB 化（B6、旧: JWT 認証の本番化）**: AuthN は Google OAuth 2.1 に移行済み（上記「AuthN 現状」参照）。残る課題は認可側で、`Authenticator::lookup_by_identity` が突合なしに任意の検証済み email を supervisor へ無条件解決する現状を、DB ベースの actor 表（sub/email → role / allowed_schemas）に差し替えること。払い出し・失効運用も本番で確定する。
+- **担当者登録の本番適用（B6）**。公開前に既存 vegapunk に名簿用 schema と初期担当者を登録し、管理 API の許可・拒否を確認します。
 - **デモ商材と signal 語彙のドメイン整合**: 現行サンプルマニュアルは `SVR-HB100`（スマートホームハブ＝電子機器）だが、signal 語彙初版は化粧品・健康食品向け。納品対象の商材を確定し、マニュアルと語彙のドメインを揃える（電子機器なら安全語彙を発熱・発火・感電系に作り直す）。
 
 ## S1-12. 追記（2026-10-06、監査ログ poisoned インスタンスの切り離し、Issue #62）

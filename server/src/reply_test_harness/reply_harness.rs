@@ -14,10 +14,10 @@ use super::PROJECT_ID;
 use crate::api::{api_router, ApiState};
 use crate::config::{AppConfig, ProjectConfig};
 use crate::harness::audit::WormAuditLog;
+use crate::harness::authn::ServicePrincipal;
 use crate::harness::knowledge::{csv_list, harness_node_id};
 use crate::harness::{CaseConvState, Harness};
 use crate::mcp::ToolService;
-use crate::oauth::VerifiedIdentity;
 use crate::vegapunk::{GrpcLimits, VegapunkClient};
 
 const API_KEY: &str = "reply-test-harness-key";
@@ -170,15 +170,11 @@ impl ReplyHarness {
     }
 
     pub(crate) async fn conv_state(&self, case_id: &str) -> CaseConvState {
-        let identity = VerifiedIdentity {
-            sub: "service:answer-api".to_string(),
-            email: "answer-api@cs-support.internal".to_string(),
-        };
         let ctx = self
             .state
             .harness
-            .begin(
-                &identity,
+            .begin_service(
+                ServicePrincipal::AnswerApi,
                 &self.state.config.projects[0].schema,
                 self.state.config.projects[0].manual_schema,
             )
