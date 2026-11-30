@@ -59,11 +59,13 @@ cargo run --locked --bin manage_agents -- issue-token --project-id urtect --outp
 
 ## 4. 共通鍵からの切り替え
 
-この版の応答 API は `CS_SUPPORT_ANSWER_API_KEY` を読みません。共通鍵による要求は 401 です。次の順で切り替えます。
+本番切り替え前に、[DB の権限要件](../../specs/production-cs-mcp.md#エージェントの実行環境と-db-の権限)を検証環境で満たす必要があります。現行の配備手順は vegapunk の資格情報を共用しており、この条件は未達です。以下は DB 側の分離と製品サポート連携の検証後に行う、応答 API の切り替え手順です。
+
+この版の応答 API は `CS_SUPPORT_ANSWER_API_KEY` を読みません。共通鍵による要求は 401 です。
 
 1. 2 章と 3 章を実施し、`urtect` と `homesec` のトークンを LINE アダプタ用 secret の新しいバージョンとして登録します（稼働中の旧サーバには影響しません）。
 2. CS 本体と homesec advisor を新しい版に更新します。
-3. 直後に `cs-support-line` と `homesec-line` を再起動し、新しい secret のバージョンを読み込ませます。2 と 3 の間の LINE の要求は 401 になり、LINE アダプタは既定の代替文を返します。
+3. 直後に `cs-support-line` と `homesec-line` を再起動し、新しい secret のバージョンを読み込ませます。2 と 3 の間の LINE の要求は 401 になり、LINE アダプタは既定の代替文を返します。再起動でメモリ内のセッションが消えるため、進行中の相談で次のメッセージが新しい案件として扱われる場合があります。DB に保存済みの案件は残ります。
 4. 各 LINE 窓口から 1 件ずつ送信し、200 になることを確認します。CS のトークンを `homesec` 側へ、homesec のトークンを `urtect` 側へ送ると 403 になることも確認します。
 5. 確認後、両サーバの `CS_SUPPORT_ANSWER_API_KEY` の注入を外し、使用を終了した旧バージョンだけを無効化します。LINE が参照する新バージョンは有効に保ちます。
 
