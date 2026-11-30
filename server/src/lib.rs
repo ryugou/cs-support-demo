@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod advisor;
+pub mod agent;
 pub mod api;
 pub mod config;
 pub mod corpus;

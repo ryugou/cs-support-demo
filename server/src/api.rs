@@ -4,12 +4,12 @@
 //! （以下「design doc」）。既存 MCP インターフェースは変更しない。両者は同じ
 //! `Harness::evaluate()`（rmcp 非依存の domain 入口）を共有する薄いアダプタである。
 //!
-//! 認証は Google OAuth（`oauth::middleware::require_google_auth`）ではなく、
-//! env `CS_SUPPORT_ANSWER_API_KEY`（Secret Manager 注入）との定数時間比較。
+//! 応答 API はエージェント名簿で要求先と Bearer トークンを照合する。
 //! `config.api.enabled`（既定 false）が false のときはこのモジュールのルートを
 //! main.rs 側で登録しない（design doc §3）。
 
-use crate::config::AppConfig;
+use crate::agent::{Agent, AgentKind, AgentRegistry, ReplyAuthError};
+use crate::config::{AppConfig, ProjectConfig};
 use crate::harness::adopt_product_references_for_extraction_mode;
 use crate::harness::authn::ServicePrincipal;
 use crate::harness::case_switch;
@@ -33,7 +33,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 /// リクエストボディ（design doc §2、`end_user_id` は 2026-08-16 admin dashboard design doc §3
@@ -160,31 +159,10 @@ pub fn validate(req: &ReplyRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// タイミング攻撃で API キーを漏らさないための定数時間比較。
-///
-/// 通常の `==` は不一致バイトを見つけた時点で早期リターンするため、比較にかかる時間から
-/// 鍵の先頭一致長を推測されうる（タイミングサイドチャネル）。ここでは長さが一致する場合、
-/// 途中に不一致バイトがあっても早期リターンせず、全バイトを XOR して OR で畳み込み、
-/// 最後にまとめて 0 判定する。**ただし長さ不一致は早期リターンする**（`a.len() != b.len()`
-/// で即 `false`）。したがってこの関数単体では長さそのものは秘匿されない（比較にかかる時間から
-/// 長さの違いは判別しうる）。`authorize` はこの性質を踏まえ、比較の前に両辺を SHA-256 で
-/// ハッシュしてから渡す。ハッシュ後は常に 32 バイト同士の比較になるため、長さ不一致という
-/// 早期リターン可能な情報そのものが比較の手前で消え、上記の長さ秘匿の弱さは経路上で問題に
-/// ならない。
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 /// `Authorization` ヘッダから Bearer トークンを取り出す。
 ///
 /// `oauth::middleware::parse_bearer` と同じ規律（RFC 9110: auth-scheme は
 /// case-insensitive、スキームとトークンの間は space/tab、トークン末尾の OWS も trim）。
-/// あちらは Google JWT 検証専用の private 関数で、こちらは固定 API キー比較専用の
-/// ロジックであり、認証方式ごと（JWT 検証 vs 定数時間文字列比較）に呼び出し元の
-/// 責務が異なるため、モジュールをまたいだ共有はせず同じ小さな規律だけを複製する。
 fn extract_bearer_token(header_value: &str) -> Option<&str> {
     let idx = header_value.find([' ', '\t'])?;
     let (scheme, rest) = header_value.split_at(idx);
@@ -194,49 +172,77 @@ fn extract_bearer_token(header_value: &str) -> Option<&str> {
     Some(rest.trim_matches([' ', '\t']))
 }
 
-/// 両辺を SHA-256 でハッシュしてから `constant_time_eq` で比較する。
-///
-/// **比較されるのは常に 32 バイト（SHA-256 の出力長）同士である。** `a` / `b` の元の長さが
-/// どれだけ異なっていても、ハッシュ後は必ず同じ長さになるため、`constant_time_eq` の
-/// 早期 return 分岐（`a.len() != b.len()` で即 `false`）は実質的に踏まれず、比較にかかる
-/// 時間から元の入力の長さの一致・不一致が漏れない（タイミングサイドチャネル対策）。
-///
-/// `authorize` から切り出した小さな関数（Stage 2 レビュー指摘: 切り出す前は、`authorize`
-/// が実際にハッシュ化しているかどうかをテストが呼び出し結果からしか確認できず、テストが
-/// 自前で SHA-256 を計算して `constant_time_eq` に渡すだけでは production の経路を
-/// 検証したことにならなかった）。
-fn hashed_constant_time_eq(a: &str, b: &str) -> bool {
-    let a_hash = Sha256::digest(a.as_bytes());
-    let b_hash = Sha256::digest(b.as_bytes());
-    constant_time_eq(&a_hash, &b_hash)
-}
-
-/// `Authorization: Bearer <key>` を `api_key` と定数時間比較する。
-///
-/// ヘッダ欠落・スキーム不一致・トークン不一致はすべて `false`（呼び出し側は
-/// 401 `{"error":"unauthorized",...}` を返す。design doc §3）。
-///
-/// `api_key` が空文字の場合は常に `false`（`""` と `""` の一致でトークン無しの
-/// リクエストまで通さない）。main.rs の起動時 fail-closed チェック（`[api] enabled = true`
-/// かつ env 未設定・空文字は起動失敗）により通常は空文字が渡ることはないが、この関数
-/// 単体の契約としても「空鍵は誰も認証されない」を保証する（設定不備の実質無認証化を
-/// 多重に防ぐ。`config.rs::read_secret_file` と同じ規律）。
-///
-/// 実際の比較は [`hashed_constant_time_eq`] に委譲する（Stage 2 レビュー指摘: 比較の直前に
-/// 両辺を SHA-256 でハッシュすることで、`presented` / `api_key` の生の長さの違いに由来する
-/// タイミングサイドチャネルを消す）。
-pub fn authorize(headers: &HeaderMap, api_key: &str) -> bool {
-    if api_key.is_empty() {
-        return false;
-    }
-    let Some(presented) = headers
+pub(crate) async fn authorize_agent(
+    agents: &AgentRegistry,
+    headers: &HeaderMap,
+    project_id: &str,
+) -> Result<Agent, Box<Response>> {
+    let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(extract_bearer_token)
-    else {
-        return false;
+        .and_then(extract_bearer_token);
+    let rejection = match agents.authorize_reply(presented, project_id).await {
+        Ok(agent) => return Ok(agent),
+        Err(ReplyAuthError::Unauthorized) => error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid Authorization: Bearer <agent token> header",
+        ),
+        Err(ReplyAuthError::Forbidden) => agent_forbidden_response(project_id),
+        Err(ReplyAuthError::Unavailable(err)) => agent_registry_unavailable(&err, project_id),
     };
-    hashed_constant_time_eq(presented, api_key)
+    Err(Box::new(rejection))
+}
+
+pub(crate) fn agent_forbidden_response(project_id: &str) -> Response {
+    error_response(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        format!("the agent token is not permitted for project_id={project_id}"),
+    )
+}
+
+pub(crate) fn agent_registry_unavailable(err: &anyhow::Error, project_id: &str) -> Response {
+    tracing::error!(
+        error = ?err,
+        project_id = %project_id,
+        "answer api: failed to read the agent registry"
+    );
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "failed to verify the agent token; retry later",
+    )
+}
+
+pub(crate) fn served_project<'a>(
+    config: &'a AppConfig,
+    agent: &Agent,
+    kind: AgentKind,
+) -> Result<&'a ProjectConfig, Box<Response>> {
+    let Some(project) = config
+        .projects
+        .iter()
+        .find(|p| p.project_id == agent.project_id)
+    else {
+        return Err(Box::new(error_response(
+            StatusCode::NOT_FOUND,
+            "unknown_project",
+            format!("no project configured for project_id={}", agent.project_id),
+        )));
+    };
+    if agent.kind != kind || agent.schema != project.schema {
+        tracing::error!(
+            project_id = %agent.project_id,
+            "answer api: the agent registry disagrees with the configured project"
+        );
+        return Err(Box::new(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "the agent is not served by this deployment; contact the operator",
+        )));
+    }
+    Ok(project)
 }
 
 /// `/api/reply` ルートが共有する状態。
@@ -248,9 +254,8 @@ pub struct ApiState {
     pub config: Arc<AppConfig>,
     pub harness: Arc<Harness>,
     pub tools: ToolService,
-    /// env `CS_SUPPORT_ANSWER_API_KEY` の値。ログ・Debug 出力に絶対に含めないため、
-    /// この構造体は `Debug` を derive しない。
-    pub api_key: String,
+    /// エージェントごとの応答トークンを照合する名簿。
+    pub agents: AgentRegistry,
 }
 
 /// `/api/reply` が返す応答の種別（会話フロー v1.1 design doc §2 の決定表）。
@@ -1643,25 +1648,13 @@ async fn reply_handler(
     headers: HeaderMap,
     body: Result<Json<ReplyRequest>, JsonRejection>,
 ) -> Response {
-    if !authorize(&headers, &state.api_key) {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "missing or invalid Authorization: Bearer <API key> header",
-        );
-    }
-
-    let Some(project) = state
-        .config
-        .projects
-        .iter()
-        .find(|p| p.project_id == project_id)
-    else {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "unknown_project",
-            format!("no project configured for project_id={project_id}"),
-        );
+    let agent = match authorize_agent(&state.agents, &headers, &project_id).await {
+        Ok(agent) => agent,
+        Err(response) => return *response,
+    };
+    let project = match served_project(&state.config, &agent, AgentKind::CsSupport) {
+        Ok(project) => project,
+        Err(response) => return *response,
     };
 
     let req = match body {
@@ -2380,7 +2373,9 @@ pub fn api_router(state: ApiState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::fixture::{registry_at, seed_agent};
     use crate::harness::reply::MAX_JEV_HISTORY_CHARS;
+    use crate::reply_test_harness::fake_vegapunk::{FakeVegapunk, GraphStore};
 
     fn valid_request() -> ReplyRequest {
         ReplyRequest {
@@ -2560,110 +2555,18 @@ mod tests {
         assert!(validate(&req).is_ok());
     }
 
-    // ---- constant_time_eq ----
+    // ---- extract_bearer_token ----
 
     #[test]
-    fn constant_time_eq_accepts_matching_bytes() {
-        assert!(constant_time_eq(b"secret-key", b"secret-key"));
+    fn extract_bearer_token_accepts_a_case_insensitive_scheme_and_trims_ows() {
+        assert_eq!(extract_bearer_token("Bearer abc"), Some("abc"));
+        assert_eq!(extract_bearer_token("bearer \tabc "), Some("abc"));
     }
 
     #[test]
-    fn constant_time_eq_rejects_different_bytes_of_same_length() {
-        assert!(!constant_time_eq(b"secret-key", b"secret-kez"));
-    }
-
-    #[test]
-    fn constant_time_eq_rejects_different_lengths() {
-        assert!(!constant_time_eq(b"short", b"much-longer-value"));
-    }
-
-    #[test]
-    fn constant_time_eq_treats_empty_slices_as_equal() {
-        assert!(constant_time_eq(b"", b""));
-    }
-
-    // ---- hashed_constant_time_eq ----
-    //
-    // `authorize` が実際に呼ぶ関数を直接テストする（Stage 2 レビュー指摘: 以前はテストが
-    // 自前で SHA-256 を計算して `constant_time_eq` に渡すだけで、`authorize` がハッシュ化
-    // しているかどうかを一切検証しておらず、ハッシュ化を外す退行があっても検出できなかった）。
-
-    /// 元の長さが大きく異なる不一致入力でも `false` を返す。ハッシュ化を外して生の
-    /// バイト列比較へ戻す退行が起きると、この経路自体は生比較でも `false` になるため
-    /// この 1 件だけでは退行を検出できない（下の完全一致テストと対で意味を持つ）。
-    #[test]
-    fn hashed_constant_time_eq_rejects_mismatched_inputs_of_very_different_lengths() {
-        assert!(!hashed_constant_time_eq(
-            "short",
-            "a-much-longer-configured-api-key-value-that-does-not-match"
-        ));
-    }
-
-    /// 完全一致では `true` を返す。長さが大きく異なる入力同士でもハッシュ化さえしていれば
-    /// 一致判定は正しく行われることを確認する。
-    #[test]
-    fn hashed_constant_time_eq_accepts_identical_inputs() {
-        let value = "a-much-longer-configured-api-key-value-that-does-match";
-        assert!(hashed_constant_time_eq(value, value));
-    }
-
-    /// `authorize` 経由でも上記の性質が実際に成立すること（presented と configured の
-    /// 元の長さが大きく異なっていても、不一致は正しく判定される）。
-    #[test]
-    fn authorize_rejects_mismatched_keys_of_very_different_lengths() {
-        let headers = headers_with_bearer("Bearer x");
-        assert!(!authorize(
-            &headers,
-            "a-much-longer-configured-api-key-that-does-not-match"
-        ));
-    }
-
-    // ---- authorize ----
-
-    fn headers_with_bearer(value: &str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::AUTHORIZATION, value.parse().unwrap());
-        headers
-    }
-
-    #[test]
-    fn authorize_accepts_matching_bearer_key() {
-        let headers = headers_with_bearer("Bearer correct-key");
-        assert!(authorize(&headers, "correct-key"));
-    }
-
-    #[test]
-    fn authorize_rejects_mismatched_key() {
-        let headers = headers_with_bearer("Bearer wrong-key");
-        assert!(!authorize(&headers, "correct-key"));
-    }
-
-    #[test]
-    fn authorize_rejects_missing_authorization_header() {
-        let headers = HeaderMap::new();
-        assert!(!authorize(&headers, "correct-key"));
-    }
-
-    #[test]
-    fn authorize_rejects_non_bearer_scheme() {
-        let headers = headers_with_bearer("Basic correct-key");
-        assert!(!authorize(&headers, "correct-key"));
-    }
-
-    #[test]
-    fn authorize_accepts_lowercase_bearer_scheme() {
-        let headers = headers_with_bearer("bearer correct-key");
-        assert!(authorize(&headers, "correct-key"));
-    }
-
-    #[test]
-    fn authorize_rejects_empty_configured_key() {
-        // 設定不備（空文字の api_key）で誰でも通ってしまう事故を防ぐ。
-        // main.rs の起動時 fail-closed チェックが空文字を弾くため通常は起きないが、
-        // この関数単体でも「空 == 空」で一致させない（本来は main.rs 側で防ぐ話だが、
-        // 関数の契約として空鍵の実質無認証化を許さないことを明示する）。
-        let headers = headers_with_bearer("Bearer ");
-        assert!(!authorize(&headers, ""));
+    fn extract_bearer_token_rejects_other_schemes() {
+        assert_eq!(extract_bearer_token("Basic abc"), None);
+        assert_eq!(extract_bearer_token("Bearer"), None);
     }
 
     // ---- decide_reply_action（会話フロー v1.1 design doc §2 の決定表） ----
@@ -4806,7 +4709,7 @@ mod tests {
     /// この呼び出しが `panic!` しない・`None` を返すことで間接的に確認する）。
     #[tokio::test]
     async fn detect_product_switch_fails_back_to_none_when_loading_product_models_errors() {
-        let state = test_api_state("correct-key");
+        let state = test_api_state();
         let ctx = test_request_context(&state);
         let allowlist = product_gate::ProductAllowlist::from_models(vec!["ADC-V724".to_string()]);
         let result = detect_product_switch(
@@ -6053,7 +5956,7 @@ mod tests {
 
     #[tokio::test]
     async fn ok_reply_response_normalizes_body_and_preserves_case_id() {
-        let state = test_api_state("correct-key");
+        let state = test_api_state();
         let ctx = test_request_context(&state);
         // `test_harness()` は `knowledge: None` なので ConversationTurn の書き込みは必ず
         // 失敗する（warn ログのみで応答は止めない、下の
@@ -6092,7 +5995,7 @@ mod tests {
     /// の判定とは独立に固定できる）。
     #[tokio::test]
     async fn ok_reply_response_sets_case_reset_true_when_the_caller_detected_a_switch() {
-        let state = test_api_state("correct-key");
+        let state = test_api_state();
         let ctx = test_request_context(&state);
         let response = ok_reply_response(
             &state,
@@ -6121,7 +6024,7 @@ mod tests {
     /// それでも 200 が返ることを固定する。
     #[tokio::test]
     async fn ok_reply_response_still_returns_a_response_when_turn_recording_fails() {
-        let state = test_api_state("correct-key");
+        let state = test_api_state();
         let ctx = test_request_context(&state);
         let response = ok_reply_response(
             &state,
@@ -6183,10 +6086,7 @@ mod tests {
         )
         .expect("lazy connect never touches the network");
         let knowledge = crate::harness::knowledge::KnowledgeStore::new(Arc::new(client));
-        let state = test_api_state_with_harness(
-            "correct-key",
-            test_harness_with_knowledge(Some(knowledge)),
-        );
+        let state = test_api_state_with_harness(test_harness_with_knowledge(Some(knowledge)));
         let ctx = test_request_context(&state);
 
         let start = std::time::Instant::now();
@@ -6309,13 +6209,34 @@ mod tests {
         }
     }
 
-    fn test_api_state(api_key: &str) -> ApiState {
-        test_api_state_with_harness(api_key, test_harness())
+    const UNREACHABLE_VEGAPUNK: &str = "http://vegapunk.invalid:6840";
+
+    async fn routed_api_state() -> (ApiState, String, FakeVegapunk) {
+        let fake = FakeVegapunk::start(GraphStore::default()).await;
+        let token = seed_agent(
+            &fake.store,
+            "urtect",
+            TEST_SCHEMA,
+            AgentKind::CsSupport,
+            None,
+        );
+        let mut state = test_api_state();
+        state.agents = registry_at(&fake.endpoint);
+        (state, format!("Bearer {token}"), fake)
+    }
+
+    async fn routed_api() -> (Router, String, FakeVegapunk) {
+        let (state, auth, fake) = routed_api_state().await;
+        (api_router(state), auth, fake)
+    }
+
+    fn test_api_state() -> ApiState {
+        test_api_state_with_harness(test_harness())
     }
 
     /// [`test_api_state`] の `harness` を差し替えられる版（Issue #31 codex レビュー C2 の
     /// テストが、`knowledge: Some(..)` を持つ `Harness` を注入するために使う）。
-    fn test_api_state_with_harness(api_key: &str, harness: Harness) -> ApiState {
+    fn test_api_state_with_harness(harness: Harness) -> ApiState {
         let toml = r#"
 bind_addr = "127.0.0.1:3443"
 vegapunk_endpoint = "http://vegapunk.invalid:6840"
@@ -6337,7 +6258,7 @@ fallback_reply_text = "担当者が確認のうえご連絡します"
             config: Arc::new(config),
             harness: Arc::new(harness),
             tools: ToolService::new(vegapunk),
-            api_key: api_key.to_string(),
+            agents: crate::agent::fixture::registry_at(UNREACHABLE_VEGAPUNK),
         }
     }
 
@@ -6389,45 +6310,70 @@ fallback_reply_text = "担当者が確認のうえご連絡します"
     }
 
     #[tokio::test]
-    async fn reply_route_rejects_missing_authorization_with_401() {
-        let router = api_router(test_api_state("correct-key"));
-        let (status, body) = oneshot_json(
-            router,
-            "POST",
-            "/urtect/api/reply",
+    async fn reply_route_rejects_missing_malformed_or_legacy_shared_keys_with_401() {
+        let (state, auth, fake) = routed_api_state().await;
+        let unknown = format!("Bearer csat_{}", "A".repeat(43));
+        for header in [
             None,
-            r#"{"message":"こんにちは"}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body["error"], "unauthorized");
+            Some("Bearer wrong-key"),
+            Some("Bearer legacy-shared-answer-api-key"),
+            Some(unknown.as_str()),
+            Some(auth.replace("Bearer", "Basic").as_str()),
+        ] {
+            let (status, body) = oneshot_json(
+                api_router(state.clone()),
+                "POST",
+                "/urtect/api/reply",
+                header,
+                r#"{"message":"こんにちは"}"#,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{header:?}");
+            assert_eq!(body["error"], "unauthorized");
+        }
+        assert!(fake.store.queried_node_types().iter().all(|t| t == "Agent"));
     }
 
+    /// 別エージェントの有効なトークンは、body 検証・案件の読み書きより前に 403 になる。
     #[tokio::test]
-    async fn reply_route_rejects_mismatched_api_key_with_401() {
-        let router = api_router(test_api_state("correct-key"));
+    async fn reply_route_rejects_another_agents_token_with_403_before_reading_cases() {
+        let (state, _auth, fake) = routed_api_state().await;
+        let other = seed_agent(
+            &fake.store,
+            "homesec",
+            "homesec",
+            AgentKind::Advisor,
+            Some("urtect"),
+        );
         let (status, body) = oneshot_json(
-            router,
+            api_router(state),
             "POST",
             "/urtect/api/reply",
-            Some("Bearer wrong-key"),
-            r#"{"message":"こんにちは"}"#,
+            Some(&format!("Bearer {other}")),
+            "{ not json",
         )
         .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body["error"], "unauthorized");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "forbidden");
+        assert!(fake.store.queried_node_types().iter().all(|t| t == "Agent"));
     }
 
     /// project 解決（404）は認証の直後・body 検証より前に行われる（design doc §2 の処理順）。
-    /// 未知 project なので、body が壊れていても 404 が返ることも合わせて確認する。
     #[tokio::test]
-    async fn reply_route_rejects_unknown_project_with_404_before_validating_body() {
-        let router = api_router(test_api_state("correct-key"));
+    async fn reply_route_rejects_an_unconfigured_project_with_404_before_validating_body() {
+        let (state, _auth, fake) = routed_api_state().await;
+        let token = seed_agent(
+            &fake.store,
+            "no-such-project",
+            "shop-x",
+            AgentKind::CsSupport,
+            None,
+        );
         let (status, body) = oneshot_json(
-            router,
+            api_router(state),
             "POST",
             "/no-such-project/api/reply",
-            Some("Bearer correct-key"),
+            Some(&format!("Bearer {token}")),
             "{ not json",
         )
         .await;
@@ -6436,13 +6382,55 @@ fallback_reply_text = "担当者が確認のうえご連絡します"
     }
 
     #[tokio::test]
+    async fn reply_route_fails_closed_when_the_registry_disagrees_or_is_unavailable() {
+        let (state, _auth, fake) = routed_api_state().await;
+        let wrong_schema = seed_agent(&fake.store, "urtect", "homesec", AgentKind::CsSupport, None);
+        let (status, _) = oneshot_json(
+            api_router(state.clone()),
+            "POST",
+            "/urtect/api/reply",
+            Some(&format!("Bearer {wrong_schema}")),
+            r#"{"message":"こんにちは"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let advisor_kind = seed_agent(
+            &fake.store,
+            "urtect",
+            TEST_SCHEMA,
+            AgentKind::Advisor,
+            Some("x"),
+        );
+        let (status, _) = oneshot_json(
+            api_router(state.clone()),
+            "POST",
+            "/urtect/api/reply",
+            Some(&format!("Bearer {advisor_kind}")),
+            r#"{"message":"こんにちは"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        fake.store.make_queries_unavailable_for("Agent");
+        let (status, body) = oneshot_json(
+            api_router(state),
+            "POST",
+            "/urtect/api/reply",
+            Some(&format!("Bearer {advisor_kind}")),
+            r#"{"message":"こんにちは"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"], "unavailable");
+    }
+
+    #[tokio::test]
     async fn reply_route_rejects_malformed_json_with_400() {
-        let router = api_router(test_api_state("correct-key"));
+        let (router, auth, _fake) = routed_api().await;
         let (status, body) = oneshot_json(
             router,
             "POST",
             "/urtect/api/reply",
-            Some("Bearer correct-key"),
+            Some(auth.as_str()),
             "{ not json",
         )
         .await;
@@ -6452,12 +6440,12 @@ fallback_reply_text = "担当者が確認のうえご連絡します"
 
     #[tokio::test]
     async fn reply_route_rejects_validation_failure_with_400() {
-        let router = api_router(test_api_state("correct-key"));
+        let (router, auth, _fake) = routed_api().await;
         let (status, body) = oneshot_json(
             router,
             "POST",
             "/urtect/api/reply",
-            Some("Bearer correct-key"),
+            Some(auth.as_str()),
             r#"{"message":"   "}"#,
         )
         .await;
@@ -6479,12 +6467,12 @@ fallback_reply_text = "担当者が確認のうえご連絡します"
     /// `request_id` を含む固定フォーマットのメッセージだけを返すことを確認する。
     #[tokio::test]
     async fn reply_returns_500_without_leaking_internal_error_when_knowledge_unavailable() {
-        let router = api_router(test_api_state("correct-key"));
+        let (router, auth, _fake) = routed_api().await;
         let (status, body) = oneshot_json(
             router,
             "POST",
             "/urtect/api/reply",
-            Some("Bearer correct-key"),
+            Some(auth.as_str()),
             r#"{"message":"カメラが反応しません"}"#,
         )
         .await;
@@ -6518,12 +6506,12 @@ fallback_reply_text = "担当者が確認のうえご連絡します"
     #[tokio::test]
     async fn reply_route_out_of_scope_model_returns_the_deterministic_reply_without_calling_evaluate(
     ) {
-        let router = api_router(test_api_state("correct-key"));
+        let (router, auth, _fake) = routed_api().await;
         let (status, body) = oneshot_json(
             router,
             "POST",
             "/urtect/api/reply",
-            Some("Bearer correct-key"),
+            Some(auth.as_str()),
             r#"{"message":"ADC-VDB101の設定を教えてください"}"#,
         )
         .await;
@@ -6566,12 +6554,13 @@ fallback_reply_text = "担当者が確認のうえご連絡します"
         // ローカルバッファ）は `test_support` を参照。このテストは router の oneshot 全体を
         // capture ウィンドウに含める必要があるため、`capture_warnings` ヘルパ（同期版）では
         // なく `test_support::capture_logs_async` を直接使う。
+        let (router, auth, _fake) = routed_api().await;
         let ((status, _body), log_text) = crate::test_support::capture_logs_async(async {
             oneshot_json(
-                api_router(test_api_state("correct-key")),
+                router,
                 "POST",
                 "/urtect/api/reply",
-                Some("Bearer correct-key"),
+                Some(auth.as_str()),
                 r#"{"message":"ADC-VDB101の設定を教えてください"}"#,
             )
             .await
@@ -6599,12 +6588,12 @@ fallback_reply_text = "担当者が確認のうえご連絡します"
     /// §4 のテンプレート文言が一切現れないことを確認する。
     #[tokio::test]
     async fn reply_route_in_scope_model_falls_through_to_the_normal_flow() {
-        let router = api_router(test_api_state("correct-key"));
+        let (router, auth, _fake) = routed_api().await;
         let (status, body) = oneshot_json(
             router,
             "POST",
             "/urtect/api/reply",
-            Some("Bearer correct-key"),
+            Some(auth.as_str()),
             r#"{"message":"ADC-V724の設定を教えてください"}"#,
         )
         .await;

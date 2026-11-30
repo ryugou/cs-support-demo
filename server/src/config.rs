@@ -115,9 +115,7 @@ fn default_admin_static_dir() -> String {
     "admin-ui/browser".to_string()
 }
 
-/// 応答生成 API の設定。API キーは env `CS_SUPPORT_ANSWER_API_KEY`（Secret Manager 注入）
-/// からのみ読む（config への平文記載はしない）。`enabled = true` かつ鍵未設定は
-/// main.rs の起動時 fail-closed チェックで弾く（`LlmConfig` と同じパターン）。
+/// Configures the reply API and its conversation policy.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ApiConfig {

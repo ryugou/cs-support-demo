@@ -75,6 +75,25 @@ Web 連携の設計案では、ブラウザから送られたメッセージを�
 
 現行の `main` では、Google 認証を通った担当者に、そのサービスに設定した全スキーマを許可しています。初版の利用を開始する条件は、事前登録した本人が両窓口にアクセスでき、未登録のアカウントによる業務データの閲覧・更新が拒否されることです。
 
+### 初版の実装（2026-11-30）
+
+所有ユーザとエージェントは vegapunk の `cs-support-agents` schema（`schema/cs-support-agents.yml`）に保存します。名簿の読み書きは `server/src/agent.rs`、運用者の操作は `manage_agents` CLI が担います。手順は [`docs/runbooks/agent-registry-and-reply-tokens.md`](../docs/runbooks/agent-registry-and-reply-tokens.md) を正本とします。
+
+- `OwnerUser` は `user_id`（サーバ発行の UUID v4）、`google_actor_id`（`google-sub:<sub>`）、`role`（`operator` または `customer`）を持ちます。`google_actor_id` は所有ユーザ間で一意で、`operator` は一人だけです。
+- `Agent` は `project_id`、`owner_user_id`、`schema`、`kind`（`cs_support` または `advisor`）、`display_name`、advisor だけが持つ `support_project_id`、発行済みの場合の `token_hash` を一つのノードに持ちます。ノード ID は `project_id` から決まります。
+- 新規作成では、サーバが `project_id` を UUID v4 で発行します。CLI には `project_id` を指定する引数がありません。主スキーマ名は `agent-<project_id>` として割り当てます。異なるエージェントが同時に作成されても、同じ物理スキーマ名を指定して共有することはできません。所有ユーザが未登録の場合も拒否します。
+- `urtect` と `homesec` は、表の値（ID・schema・種別、`homesec` の連携先 `urtect`）のまま明示的に取り込み、運用者の所有として登録します。ほかの所有者は取り込めません。
+- advisor の連携先は、同じ所有者の `cs_support` エージェントに限ります。登録時と応答 API の各要求で照合し、要求時は連携先の schema がサービスに設定した `support_schema` と一致することも確認します。
+- 応答トークンは `csat_` に続く 32 バイトの OS 乱数（base64url）です。名簿には SHA-256 のハッシュだけを保存します。発行・再発行はエージェントノードの `token_hash` を一回の更新で置き換えるため、有効なトークンは常に一つで、旧トークンは更新完了後に 401 になります。ほかのエージェントのノードは変更しません。平文は運用者が指定した新規ファイル（`0600`、既存ファイル・シンボリックリンクは拒否）にだけ書き出します。名簿への書き込み結果が通信障害で不明な場合は、運用者用ファイルを保持してエラーを返します。
+- 応答 API は、トークンのハッシュでエージェントを引き、パスの `project_id` と一致しなければ 403 を返します。続いて、サービスの config に同じ `project_id` があり、schema と種別が名簿と一致することを確認します。不在は 404、不一致は 503 です。ここまで案件の読み書きと応答生成は行いません。`CS_SUPPORT_ANSWER_API_KEY` は読みません。
+- 応答 API のサービス主体（`ServicePrincipal`）と、管理 API・MCP の担当者照合（`cs-support-access`）は変更していません。
+
+初版で残す事項は次のとおりです。
+
+- 提供する `project_id` と schema の対応は、各サービスの config `[[projects]]` にも残ります。名簿と config の不一致は 503 で検出します。MCP・管理 API・応答 API の提供先を名簿から読む移行は後段で行います。新規エージェントを提供するには、config への追加とデプロイが必要です。
+- vegapunk に条件付き書き込みが無いため、所有ユーザの `google_actor_id` の一意性と運用者の唯一性は、書き込み前の照会で確認します。初版の所有ユーザ登録は一人の運用者が順に実行します。
+- 所有者の変更（引き渡し）、トークンの失効だけを行う操作、名簿の一覧表示、管理画面からの再発行、公開サインアップ、Web 連携は未実装です。
+
 ## 絶対前提
 
 `cs-support-mcp` は AuthN / AuthZ Harness を内包する CS domain MCP とする。
@@ -988,7 +1007,7 @@ S1-9「残る確定事項（MCP 側）」および未決事項のうち、次を
 4. 利用終了時は `DeleteNodes` の `ids` に登録時の ID を渡します。ロール変更・削除後は同じログインの次のリクエストで確認できます。削除後、または別 project だけに登録した担当者からの `GET /{project_id}/admin/api/threads` は 403 です。
 5. 外部に公開する前に、登録済み担当者の閲覧、未登録者の 403、閲覧担当の訂正の 403 を確認します。名簿の読み取り障害、登録の重複、役割の欠落・不正では 503 を返します。無効な Google トークンや未ログインは 401 です。公開後も担当者登録の追加・削除に CS の再デプロイは不要です。
 
-`cs-support-access` は業務用 project の schema として指定できません。LINE 等の回答 API は従来の API キーと固定のサービス主体で動作します。
+`cs-support-access` は業務用 project の schema として指定できません。LINE 等の回答 API はエージェント別のトークンと固定のサービス主体で動作します（「初版の実装（2026-11-30）」）。
 
 ### OAuth AS の残存リスク（2026-07-21、意識的に受容したもの）
 

@@ -991,6 +991,13 @@ impl Harness {
                 .all(|p| p.schema != knowledge::ACTOR_SCHEMA),
             "invalid project schema: reserved for the Google actor allowlist"
         );
+        anyhow::ensure!(
+            config
+                .projects
+                .iter()
+                .all(|p| p.schema != crate::agent::AGENT_SCHEMA),
+            "invalid project schema: reserved for the agent registry"
+        );
         let resolve_path = |p: &str| {
             let path = Path::new(p);
             if path.is_absolute() {

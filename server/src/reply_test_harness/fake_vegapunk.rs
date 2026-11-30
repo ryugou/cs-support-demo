@@ -27,12 +27,19 @@ struct EdgeKey {
     edge_type: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteFailure {
+    BeforeCommit,
+    AfterCommit,
+}
+
 #[derive(Default)]
 struct GraphState {
     nodes: BTreeMap<String, NodeRecord>,
     edges: BTreeSet<EdgeKey>,
     unavailable_node_types: BTreeSet<String>,
     unavailable_after_server_write: BTreeSet<String>,
+    write_failures: BTreeMap<String, WriteFailure>,
     queried_node_types: Vec<String>,
 }
 
@@ -94,6 +101,19 @@ impl GraphStore {
         self.lock()
             .unavailable_node_types
             .insert(node_type.to_string());
+    }
+
+    pub(crate) fn fail_write(&self, node_type: &str, failure: WriteFailure) {
+        self.lock()
+            .write_failures
+            .insert(node_type.to_owned(), failure);
+    }
+
+    fn write_failure(&self, nodes: &[pb::Node]) -> Option<WriteFailure> {
+        let state = self.lock();
+        nodes
+            .iter()
+            .find_map(|node| state.write_failures.get(&node.r#type).copied())
     }
 
     pub(crate) fn make_queries_unavailable_after_the_server_writes(&self, node_type: &str) {
@@ -308,7 +328,15 @@ engine_impl! {
         &self,
         request: Request<pb::UpsertNodesRequest>,
     ) -> Result<Response<pb::UpsertNodesResponse>, Status> {
-        let upserted_count = self.put_nodes(request.into_inner().nodes);
+        let nodes = request.into_inner().nodes;
+        let failure = self.store.write_failure(&nodes);
+        if failure == Some(WriteFailure::BeforeCommit) {
+            return Err(Status::unavailable("write rejected"));
+        }
+        let upserted_count = self.put_nodes(nodes);
+        if failure == Some(WriteFailure::AfterCommit) {
+            return Err(Status::unavailable("write acknowledgement lost"));
+        }
         Ok(Response::new(pb::UpsertNodesResponse { upserted_count }))
     }
 

@@ -51,8 +51,12 @@ pub struct Actor {
 
 impl VerifiedIdentity {
     pub(super) fn actor_id(&self) -> String {
-        format!("{ACTOR_ID_PREFIX}{}", self.sub)
+        google_actor_id(&self.sub)
     }
+}
+
+pub(crate) fn google_actor_id(sub: &str) -> String {
+    format!("{ACTOR_ID_PREFIX}{sub}")
 }
 
 impl Actor {

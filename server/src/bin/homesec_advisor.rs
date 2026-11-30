@@ -82,20 +82,6 @@ async fn main() -> Result<()> {
         );
     }
 
-    // F4（main.rs 由来）: trim してから空判定する。`openssl rand -base64 32 |
-    // gcloud secrets create --data-file=-` は値の末尾に改行を残すため、trim しないと
-    // 定数時間比較（`api::authorize`）が必ず不一致になり、全メッセージ 401 で気づきにくい
-    // 障害になる。
-    let answer_api_key = env::var("CS_SUPPORT_ANSWER_API_KEY")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
-    if answer_api_key.is_none() {
-        anyhow::bail!(
-            "[api] enabled = true but CS_SUPPORT_ANSWER_API_KEY is not set (or empty); \
-             set it (Secret Manager injection) before starting the server"
-        );
-    }
     // `[api] fallback_reply_text` は検査しない: advisor の fallback 文は
     // `advisor::canned::FALLBACK_TEXT` 固定で、この config 値を一切読まないため
     // (CS 本体 `main.rs` はこの値を使うので、あちらでは検査が必要)。既定値は
@@ -292,10 +278,6 @@ async fn main() -> Result<()> {
     // `/{project_id}/api/reply`(design doc §3.3)。`config.api.enabled` は起動時検査
     // (冒頭の `if !config.api.enabled { bail! }`)で既に true であることが保証済みなので、
     // ここでは条件分岐しない。
-    let api_key = answer_api_key.clone().expect(
-        "invariant violated: CS_SUPPORT_ANSWER_API_KEY was not resolved at startup (the \
-         fail-closed check above should have aborted first)",
-    );
     // Issue #50 バッチ1: `support_tools` は `vegapunk.clone()` を先に済ませておく(下の
     // struct literal で `vegapunk,` フィールドが値を move するため)。
     let support_tools = ToolService::new(vegapunk.clone());
@@ -304,8 +286,8 @@ async fn main() -> Result<()> {
         harness: harness.clone(),
         llm,
         ng,
+        agents: cs_support_mcp::agent::AgentRegistry::new(vegapunk.clone()),
         vegapunk,
-        api_key,
         images_dir,
         public_host,
         support_harness,

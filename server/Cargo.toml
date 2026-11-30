@@ -114,3 +114,7 @@ path = "src/bin/ingest_urtect_lp.rs"
 [[bin]]
 name = "verify_deploy"
 path = "src/bin/verify_deploy.rs"
+
+[[bin]]
+name = "manage_agents"
+path = "src/bin/manage_agents.rs"

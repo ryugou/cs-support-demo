@@ -73,8 +73,8 @@ MCP 経由で case_id を打ち間違えたときに黙って新規 case へ合�
 
 ## 3. 認証
 
-- env `CS_SUPPORT_ANSWER_API_KEY`（Secret Manager 注入）と `Authorization: Bearer` の値を定数時間比較する。Google OAuth（`require_google_auth`）はこのルートに適用しない
-- config `[api] enabled`（既定 `false`）。`enabled = true` かつキー未設定なら起動時に失敗させる（`CS_SUPPORT_LLM_API_KEY` と同じ fail-closed パターン）。`enabled = false` ならルートを登録しない
+- 応答 API はエージェント名簿で Bearer トークンと `project_id` を照合します。発行と失効の手順は `docs/runbooks/agent-registry-and-reply-tokens.md` に従います。
+- config の `[api] enabled`（既定 `false`）で応答 API の公開を制御します。トークンは要求ごとに照合し、名簿を読み取れない場合は 503 を返します。
 - 認証通過後は固定のサービス principal（`sub = "service:answer-api"`、`email = "answer-api@cs-support.internal"`、`email_verified = true` 相当の VerifiedIdentity）を `harness.begin()` に渡す。actor 解決は既存の `lookup_by_identity` をそのまま使う（本 API が外部へ公開する操作は evaluate による応答生成のみであり、supervisor 専用操作は公開しない）。監査 actor はこのサービス principal になる
 
 ## 4. 応答文の決定
@@ -156,7 +156,7 @@ config 追加（`[api]` セクション）:
 
 Secret Manager 追加（すべて `openssl rand -base64 32` 相当以上の強度、または LINE 発行値）:
 
-- `cs-support-answer-api-key` → service の `CS_SUPPORT_ANSWER_API_KEY` と LINE アダプタの `CS_ANSWER_API_KEY` に注入
+- LINE アダプタの `CS_ANSWER_API_KEY` には連携先エージェントの応答トークンを注入します。
 - `line-channel-secret` / `line-channel-access-token` → LINE アダプタに注入
 
 デプロイ:

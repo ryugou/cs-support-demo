@@ -16,6 +16,10 @@ The demo stores product manuals as graph structure:
 
 No issue/trouble-log data is included in the initial demo.
 
+## エージェントの登録と応答 API
+
+運用者は `manage_agents` で所有ユーザとエージェントを登録し、エージェントごとの応答 API トークンを発行・再発行できます。既存の窓口は `urtect` と `homesec` の URL を引き継ぎます。[初回登録と LINE の切り替え手順](docs/runbooks/agent-registry-and-reply-tokens.md)
+
 ## Production CS MCP Step 1 (Harness)
 
 `specs/production-cs-mcp.md` の Step 1 実装。全 tool が MCP 内 Harness
