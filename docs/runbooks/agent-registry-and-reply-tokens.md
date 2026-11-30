@@ -1,41 +1,28 @@
-# エージェント名簿と応答 API トークンの運用手順
+# 所有ユーザとエージェントの登録・応答 API トークンの運用手順
 
 | 項目 | 内容 |
 | --- | --- |
 | 目的 | 所有ユーザとエージェントを登録し、応答 API（`POST /{project_id}/api/reply`）のエージェント別トークンを発行・再発行する手順を定めます |
 | 読者 | vegapunk の書き込み権限を持つ運用者 |
-| 正本の範囲 | 名簿の初期化、旧 2 窓口の取り込み、新規エージェントの作成、トークンの発行・再発行、共通鍵からの切り替え手順です。要件は [`../../specs/production-cs-mcp.md`](../../specs/production-cs-mcp.md) の「マルチテナント化の要件」と「初版の実装」を正本とします |
+| 正本の範囲 | 既存の 2 窓口の引き継ぎ、新規エージェントの作成、応答 API トークンの発行と再発行を扱います。[マルチテナント化の要件](../../specs/production-cs-mcp.md#マルチテナント化の要件2026-11-30) |
 | 関連文書 | Google 担当者の登録は `specs/production-cs-mcp.md` の「Google 担当者の登録・変更・削除」、実装は `server/src/agent.rs` と `server/src/bin/manage_agents.rs` |
 
 ## 1. 前提
 
 - `manage_agents` は vegapunk の `cs-support-agents` schema に書き込みます。書き込みできる vegapunk トークンを、環境変数 `VEGAPUNK_BEARER_TOKEN` またはファイル（`VEGAPUNK_BEARER_TOKEN_FILE`）で渡します。トークンを引数に書きません。
 - 接続先は `VEGAPUNK_ENDPOINT` で指定します。
-- CS 本体と homesec advisor の実行用 vegapunk トークンには、`cs-support-agents` の `QueryNodes` 権限が必要です。
+- 現行の CS 本体と homesec advisor は、業務データと同じ vegapunk クライアントで権限を照合します。応答 API は `cs-support-agents` からエージェントを検索し、管理画面と MCP は `cs-support-access` から担当者の権限を検索します。
 - コマンドは `server/` で `cargo run --locked --bin manage_agents -- <サブコマンド>` として実行します。登録結果は JSON で出力します。応答トークンの平文は出ません。
 
-## 2. 初回の準備（一度だけ）
+## 2. 既存の urtect と homesec の引き継ぎ
 
-1. 名簿の schema を登録します。
+通常の Cloud Run デプロイでは、サービスのイメージを更新する前に `bootstrap-existing-agents` ジョブが走ります。ジョブの接続先、VPC、実行アカウントは `verify-deploy` と同じです。
 
-   ```sh
-   cargo run --locked --bin manage_agents -- register-schema
-   ```
+1. ジョブは vegapunk の `cs-support-agents` に運用者本人のユーザ（`user_id = 1`）を作り、`urtect` と `homesec` の所有者に設定します。既に運用者がいる場合はその ID を使います。既に所有者が割り当てられたエージェントでは、その割り当てを引き継ぎます。
+2. ジョブは各 LINE アダプタの稼働中リビジョンが参照する Secret のバージョン番号から、そのリビジョンと同じ応答 API キーを受け取り、対応するエージェントにハッシュを登録します。本番の両窓口はバージョン番号を固定しています。`latest` のような可変の参照では起動済みのインスタンスが読み込んだ値を特定できないため、移行処理は参照があいまいな場合に停止します。両窓口は従来の URL、`project_id`、キーで応答 API を呼び出せます。
+3. ジョブの成功後に、配備ワークフローが各サービスのイメージを更新します。ジョブが失敗した場合はライブトラフィックの切り替え前に止まります。途中失敗後も同じジョブを再実行できます。既に割り当てたハッシュや再発行後のトークンを初期値で上書きしません。
 
-2. 運用者本人を所有ユーザとして登録します。`--google-sub` には、本人の Google ログインで検証した `sub` を使います。出力された `user_id` を控えます。運用者は一人だけ登録できます。
-
-   ```sh
-   cargo run --locked --bin manage_agents -- register-owner --google-sub "$OPERATOR_GOOGLE_SUB" --role operator
-   ```
-
-3. 旧 2 窓口を取り込みます。`homesec` は連携先の `urtect` を先に取り込む必要があります。どちらも運用者の所有になり、`project_id`・schema・案件 ID は変わりません。
-
-   ```sh
-   cargo run --locked --bin manage_agents -- import-legacy-agent --project-id urtect
-   cargo run --locked --bin manage_agents -- import-legacy-agent --project-id homesec
-   ```
-
-4. 管理画面と MCP を利用するため、`specs/production-cs-mcp.md` の「Google 担当者の登録・変更・削除」に従い、運用者本人の Google 主体を `urtect` と `homesec` の担当者として登録します。初版の公開前に、両窓口の担当者名簿で権限を持つのが本人だけであることを確認します。
+この初期登録はサインアップ前に実行できます。運用者本人の Google アカウントを後から同じ `user_id` に紐づけるには、`manage_agents register-owner --google-sub "$OPERATOR_GOOGLE_SUB" --role operator` を使います。管理画面と MCP を利用する権限は窓口ごとに `cs-support-access` に登録します。[Google 担当者の登録・変更・削除](../../specs/production-cs-mcp.md#google-担当者の登録変更削除)
 
 ## 3. トークンの発行と再発行
 
@@ -46,7 +33,7 @@ umask 077
 cargo run --locked --bin manage_agents -- issue-token --project-id urtect --output-file "$TOKEN_DIR/urtect.token"
 ```
 
-- 名簿の更新が完了した時点で、そのエージェントの旧トークンは使えなくなります（401）。ほかのエージェントのトークンは変わりません。
+- 新しいトークンのハッシュを対象エージェントに保存した時点で、そのエージェントの旧トークンによる要求は 401 になります。
 - 更新完了を確認できない場合、CLI はエラーを返し、指定したファイルを残します。応答が途切れる前に DB が更新済みの場合があります。書き込み経路が復旧したら、別の新規ファイルへ再発行し、成功を確認したトークンを連携先に設定します。
 - `LINE_TOKEN_SECRET` には対象の LINE アダプタ用の secret 名を設定します。発行したトークンを新しいバージョンとして登録し、登録が成功したらファイルを削除します。
 
@@ -55,21 +42,17 @@ cargo run --locked --bin manage_agents -- issue-token --project-id urtect --outp
     rm "$TOKEN_DIR/urtect.token"
   ```
 
-- LINE アダプタ（`CS_ANSWER_API_KEY`）と Web サイトのバックエンドは、新しいバージョンを読み込むまで旧トークンで 401 を受けます。再発行の直後に各呼び出し元を再起動します。
+- 再発行時は、LINE アダプタの `CS_ANSWER_API_KEY` が参照する Secret のバージョンを新しい番号に更新し、そのリビジョンに切り替えます。Web サイトのバックエンドにも再発行した値を設定します。更新前のキーで送った要求は 401 になります。
 
-## 4. 共通鍵からの切り替え
+## 4. 既存の窓口の確認
 
-本番切り替え前に、[DB の権限要件](../../specs/production-cs-mcp.md#エージェントの実行環境と-db-の権限)を検証環境で満たす必要があります。現行の配備手順は vegapunk の資格情報を共用しており、この条件は未達です。以下は DB 側の分離と製品サポート連携の検証後に行う、応答 API の切り替え手順です。
+本番で確認した参照先は、`urtect` の LINE アダプタが `cs-support-answer-api-key:1`、`homesec` が `homesec-answer-api-key:1` です。初期登録ではこの二つを引き継ぎます。Cloud Run サービスの `VEGAPUNK_BEARER_TOKEN` は vegapunk に接続する際に使います。[vegapunk API のスキーマ別認可](../../specs/production-cs-mcp.md#vegapunk-api-のスキーマ別認可)
 
-この版の応答 API は `CS_SUPPORT_ANSWER_API_KEY` を読みません。共通鍵による要求は 401 です。
-
-1. 2 章と 3 章を実施し、`urtect` と `homesec` のトークンを LINE アダプタ用 secret の新しいバージョンとして登録します（稼働中の旧サーバには影響しません）。
-2. CS 本体と homesec advisor を新しい版に更新します。
-3. 直後に `cs-support-line` と `homesec-line` を再起動し、新しい secret のバージョンを読み込ませます。2 と 3 の間の LINE の要求は 401 になり、LINE アダプタは既定の代替文を返します。再起動でメモリ内のセッションが消えるため、進行中の相談で次のメッセージが新しい案件として扱われる場合があります。DB に保存済みの案件は残ります。
-4. 各 LINE 窓口から 1 件ずつ送信し、200 になることを確認します。CS のトークンを `homesec` 側へ、homesec のトークンを `urtect` 側へ送ると 403 になることも確認します。
-5. 確認後、両サーバの `CS_SUPPORT_ANSWER_API_KEY` の注入を外し、使用を終了した旧バージョンだけを無効化します。LINE が参照する新バージョンは有効に保ちます。
+通常の配備後は各 LINE 窓口から応答を確認します。API の検証では、既存の `case_id` と対応する窓口のキーを使うと同じ案件で応答し、相手の窓口へそのキーを送ると 403 になることを確認します。LINE アダプタのプロセス内に保持する会話セッションは、従来どおりインスタンスの寿命に依存します。
 
 ## 5. 新規エージェントの作成
+
+運用者はエージェントごとに業務用の vegapunk サービストークンと Secret を新しく用意します。既存の `vegapunk-bearer-token` を共用する例外は `urtect` と `homesec` の二件だけです。
 
 1. エージェントを作成します。`project_id` はサーバが UUID v4 で発行します。指定する方法はありません。物理スキーマ名は発行した ID から `agent-<project_id>` として決まります。advisor の場合は、同じ所有者の CS Support エージェントを `--support-project-id` に指定します。
 
@@ -78,17 +61,19 @@ cargo run --locked --bin manage_agents -- issue-token --project-id urtect --outp
    ```
 
 2. 同梱の管理画面を使う初版では、新しいサービスの config に、出力された `project_id` と schema を `[[projects]]` 一件として設定します。営業時間、辞書、監査ログの保存先もその窓口用に設定します。Advisor の場合は `[advisor] support_schema` を登録した連携先の主スキーマに合わせます。現行の Homesec Advisor には URTECT 固有の製品名と回答方針があるため、別ブランドで提供する際は応答内容の調整も必要です。
-3. CS の資料投入では対象スキーマを指定します。新規 Advisor の材料は、そのエージェントを含む設定を使い、`ingest_homesec --config "$ADVISOR_CONFIG" --project-id "$PROJECT_ID" --materials-file "$MATERIALS_FILE"` で投入します。
-4. 3 章の手順で対象エージェントのトークンを発行し、サービスと呼び出し元に設定を反映してデプロイします。
+3. vegapunk で、登録した `agent-<project_id>` だけを許可するサービストークンを発行します。そのエージェント専用の Secret に保存し、対象サービスの `VEGAPUNK_BEARER_TOKEN` に割り当てます。現行版は権限の照合にも同じクライアントを使うため、この構成で稼働させるには、`cs-support-agents` と `cs-support-access` を読み取り専用で照合する経路の実装が必要です。
+4. CS の資料投入では対象スキーマを指定します。新規 Advisor の材料は、そのエージェントを含む設定を使い、`ingest_homesec --config "$ADVISOR_CONFIG" --project-id "$PROJECT_ID" --materials-file "$MATERIALS_FILE"` で投入します。
+5. 提供前に、新規トークンで自分の主スキーマを検索でき、ほかのエージェントの主スキーマの検索が `PERMISSION_DENIED` になることを確認します。既存二件の共用トークンを含むほかの業務用トークンについても、新規の主スキーマが許可範囲外であることを確認します。
+6. 3 章の手順で対象エージェントの応答 API トークンを発行し、LINE アダプタや Web バックエンドに設定してデプロイします。
 
 ## 6. 応答 API の判定
 
 | 状況 | 応答 |
 | --- | --- |
-| トークンの欠落・形式不正・未登録・再発行済み、共通鍵 | 401 |
+| トークンの欠落・不正・未登録・再発行で失効したキー | 401 |
 | 別のエージェントの有効なトークン（同じ所有者でも同じ） | 403 |
 | advisor の連携先が同じ所有者の CS Support でない、または提供中の schema と違う | 403 |
 | トークンは有効だが、このサービスの config にその project がない | 404 |
-| 名簿の読み取り障害・記録の不正・config との不一致 | 503 |
+| `cs-support-agents` の読み取り障害・エージェントの記録の不正・config との不一致 | 503 |
 
 いずれの場合も、案件・会話・業務知識の読み書きと応答生成の前に止まります。

@@ -9,15 +9,36 @@ use crate::harness::authn::google_actor_id;
 const MAX_GOOGLE_SUB_LEN: usize = 255;
 const MAX_DISPLAY_NAME_CHARS: usize = 100;
 
-struct LegacyAgent {
-    project_id: &'static str,
+pub(super) struct LegacyAgent {
+    pub(super) project_id: &'static str,
     schema: &'static str,
     kind: AgentKind,
     support_project_id: Option<&'static str>,
     display_name: &'static str,
 }
 
-const LEGACY_AGENTS: [LegacyAgent; 2] = [
+impl LegacyAgent {
+    pub(super) fn to_agent(&self, owner_user_id: String, token_hash: Option<String>) -> Agent {
+        Agent {
+            project_id: self.project_id.to_owned(),
+            owner_user_id,
+            schema: self.schema.to_owned(),
+            kind: self.kind,
+            support_project_id: self.support_project_id.map(str::to_owned),
+            display_name: self.display_name.to_owned(),
+            token_hash,
+        }
+    }
+
+    pub(super) fn is_defined_as(&self, agent: &Agent) -> bool {
+        agent.project_id == self.project_id
+            && agent.schema == self.schema
+            && agent.kind == self.kind
+            && agent.support_project_id.as_deref() == self.support_project_id
+    }
+}
+
+pub(super) const LEGACY_AGENTS: [LegacyAgent; 2] = [
     LegacyAgent {
         project_id: "urtect",
         schema: "urtect",
@@ -68,30 +89,38 @@ fn validate_display_name(display_name: &str) -> Result<()> {
 impl AgentRegistry {
     /// Registers an owner user identified by a verified Google subject.
     ///
+    /// For an operator registration, an operator registered without a Google actor id keeps its
+    /// user id and is bound to the subject instead of a new owner being created.
+    ///
     /// # Errors
     /// Returns an error when the subject is malformed or already registered, when an operator
-    /// already exists for an operator registration, or when the registry cannot be written.
+    /// with a Google actor id already exists for an operator registration, or when the registry
+    /// cannot be written.
     pub async fn register_owner(&self, google_sub: &str, role: OwnerRole) -> Result<OwnerUser> {
         validate_google_sub(google_sub)?;
-        let owner = OwnerUser {
-            user_id: uuid::Uuid::new_v4().to_string(),
-            google_actor_id: google_actor_id(google_sub),
-            role,
-        };
+        let actor_id = google_actor_id(google_sub);
         ensure!(
-            self.find_owner_by("google_actor_id", &owner.google_actor_id)
+            self.find_owner_by("google_actor_id", &actor_id)
                 .await?
                 .is_none(),
             "invalid google sub: already registered as an owner"
         );
         if role == OwnerRole::Operator {
-            ensure!(
-                self.find_owner_by("role", OwnerRole::Operator.as_str())
-                    .await?
-                    .is_none(),
-                "invalid owner role: an operator is already registered"
-            );
+            if let Some(mut operator) = self.find_operator().await? {
+                ensure!(
+                    operator.google_actor_id.is_none(),
+                    "invalid owner role: an operator is already registered"
+                );
+                operator.google_actor_id = Some(actor_id);
+                self.write_node(operator.to_node()).await?;
+                return Ok(operator);
+            }
         }
+        let owner = OwnerUser {
+            user_id: uuid::Uuid::new_v4().to_string(),
+            google_actor_id: Some(actor_id),
+            role,
+        };
         ensure!(
             self.find_owner_by("user_id", &owner.user_id)
                 .await?
@@ -133,19 +162,11 @@ impl AgentRegistry {
             bail!("unsupported legacy project id: {project_id}");
         };
         let operator = self
-            .find_owner_by("role", OwnerRole::Operator.as_str())
+            .find_operator()
             .await?
             .context("invalid owner role: no operator is registered")?;
-        self.register_agent(Agent {
-            project_id: legacy.project_id.to_owned(),
-            owner_user_id: operator.user_id,
-            schema: legacy.schema.to_owned(),
-            kind: legacy.kind,
-            support_project_id: legacy.support_project_id.map(str::to_owned),
-            display_name: legacy.display_name.to_owned(),
-            token_hash: None,
-        })
-        .await
+        self.register_agent(legacy.to_agent(operator.user_id, None))
+            .await
     }
 
     /// Issues a new reply API token for `project_id`, revoking the previous one.
@@ -172,7 +193,12 @@ impl AgentRegistry {
         Ok(agent)
     }
 
-    async fn register_agent(&self, agent: Agent) -> Result<Agent> {
+    pub(super) async fn find_operator(&self) -> Result<Option<OwnerUser>> {
+        self.find_owner_by("role", OwnerRole::Operator.as_str())
+            .await
+    }
+
+    pub(super) async fn register_agent(&self, agent: Agent) -> Result<Agent> {
         agent.ensure_well_formed()?;
         validate_display_name(&agent.display_name)?;
         self.find_owner_by("user_id", &agent.owner_user_id)

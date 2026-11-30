@@ -56,3 +56,17 @@ fn unknown_kinds_and_roles_are_rejected() {
     ])
     .is_err());
 }
+
+#[test]
+fn bootstrap_existing_agents_reads_the_keys_only_from_the_environment() {
+    let parsed = parse(&["bootstrap-existing-agents"]).expect("no argument is required");
+    let Command::BootstrapExistingAgents { schema_file } = parsed.command else {
+        panic!("unexpected command: {:?}", parsed.command);
+    };
+    assert_eq!(schema_file, PathBuf::from(DEFAULT_SCHEMA_FILE));
+    for flag in ["--urtect-key", "--homesec-key", "--token", "--value"] {
+        let err = parse(&["bootstrap-existing-agents", flag, "x"])
+            .expect_err("a key value must not be accepted as an argument");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+}

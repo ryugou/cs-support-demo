@@ -1,5 +1,6 @@
 mod agent_tokens;
 mod conversation;
+mod existing_agents;
 pub(crate) mod fake_vegapunk;
 mod fixture;
 pub(crate) mod llm_stub;

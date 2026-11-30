@@ -112,6 +112,16 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Register the existing agents before switching traffic
+        env:
+          DEPLOY_IMAGE: ${{ steps.image.outputs.tag }}
+        run: |
+          python3 -m unittest discover -s deploy/cloudrun
+          manifest="$RUNNER_TEMP/bootstrap-existing-agents.json"
+          python3 deploy/cloudrun/bootstrap_existing_agents.py > "$manifest"
+          gcloud run jobs replace "$manifest" --project "$GCP_PROJECT_ID" --region "$RUN_REGION"
+          gcloud run jobs execute bootstrap-existing-agents --project "$GCP_PROJECT_ID" --region "$RUN_REGION" --wait
+
       - name: Update Cloud Run job images
         # 対象は ingest-products / ingest-rules / ingest-urtect / ingest-alarmcom /
         # merge-schema / verify-alarmcom / backfill-concept-keys / ingest-homesec /

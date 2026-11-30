@@ -19,19 +19,47 @@ fn generated_tokens_are_independent_and_well_formed() {
 }
 
 #[test]
+fn opaque_existing_keys_are_hashed_like_issued_tokens() {
+    let existing = "Zm9vYmFyLWV4aXN0aW5nLWxpbmUta2V5LTAxMjM0NTY3OA==";
+    let hashed = hash_presented_token(existing).expect("an opaque key is accepted");
+    assert_eq!(hashed, hash_token_value(existing));
+    assert!(is_token_hash(&hashed));
+    let parsed = ExistingReplyKey::from_secret(&format!("{existing}\n")).expect("parse a key");
+    assert_eq!(
+        parsed.hash(),
+        hashed,
+        "surrounding whitespace is trimmed like the old key"
+    );
+}
+
+#[test]
+fn existing_http_keys_keep_the_previously_accepted_lengths_and_whitespace() {
+    let long_key = "a".repeat(1024);
+    for presented in ["a", "internal space", "internal\ttab", long_key.as_str()] {
+        let imported = ExistingReplyKey::from_secret(&format!("{presented}\n")).unwrap();
+        assert_eq!(
+            hash_presented_token(presented).as_deref(),
+            Some(imported.hash())
+        );
+    }
+}
+
+#[test]
 fn malformed_presented_tokens_are_not_hashed() {
-    let valid = AgentToken::generate().expect("generate a token");
-    let encoded = valid.expose_for_test().trim_start_matches(TOKEN_PREFIX);
-    let too_short = valid.expose_for_test()[..valid.expose_for_test().len() - 1].to_owned();
     for presented in [
         "",
-        "legacy-shared-answer-api-key",
-        encoded,
-        too_short.as_str(),
-        &format!("{TOKEN_PREFIX}{}", "!".repeat(TOKEN_ENCODED_LEN)),
-        &format!("{}A", valid.expose_for_test()),
+        " \t ",
+        "line\nbreak",
+        "ctrl\x7f",
+        "non-ascii-キー-0123456789",
     ] {
         assert_eq!(hash_presented_token(presented), None, "{presented:?}");
+        let text = format!(
+            "{:#}",
+            ExistingReplyKey::from_secret(presented).expect_err("reject")
+        );
+        assert!(text.contains("invalid reply API key"), "{text}");
+        assert!(presented.is_empty() || !text.contains(presented), "{text}");
     }
 }
 
@@ -41,6 +69,12 @@ fn debug_output_redacts_the_token() {
     let debug = format!("{token:?}");
     assert!(!debug.contains(token.expose_for_test()), "{debug}");
     assert!(debug.contains("redacted"));
+    let key = ExistingReplyKey::from_secret(token.expose_for_test()).expect("parse a key");
+    let debug = format!("{key:?}");
+    assert!(
+        !debug.contains(token.expose_for_test()) && !debug.contains(key.hash()),
+        "{debug}"
+    );
 }
 
 #[test]

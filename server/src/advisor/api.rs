@@ -2582,6 +2582,41 @@ clarify_max_turns = 3
     }
 
     #[tokio::test]
+    async fn reply_route_accepts_the_bootstrapped_existing_key_and_rejects_the_cs_key() {
+        use crate::agent::ExistingReplyKey;
+        let (urtect, homesec) = (
+            "existing-urtect-line-key-0123456789abcdef",
+            "existing-homesec-line-key+/=0123456789abc",
+        );
+        let fake = FakeVegapunk::start(GraphStore::default()).await;
+        let mut state = advisor_test_state(None);
+        state.agents = crate::agent::fixture::registry_at(&fake.endpoint);
+        let key = |value| ExistingReplyKey::from_secret(value).expect("a well-formed key");
+        state
+            .agents
+            .bootstrap_existing_agents(&key(urtect), &key(homesec))
+            .await
+            .expect("bootstrap the existing agents");
+        let before = fake.store.queried_node_types().len();
+        for (token, expected) in [
+            (homesec, StatusCode::BAD_REQUEST),
+            (urtect, StatusCode::FORBIDDEN),
+        ] {
+            let (status, body) = oneshot_json(
+                advisor_api_router(state.clone()),
+                "POST",
+                "/homesec/api/reply",
+                Some(&format!("Bearer {token}")),
+                r#"{"message":"   "}"#,
+            )
+            .await;
+            assert_eq!(status, expected, "{body}");
+        }
+        let queried = fake.store.queried_node_types().split_off(before);
+        assert!(queried.iter().all(|t| t == "Agent"), "{queried:?}");
+    }
+
+    #[tokio::test]
     async fn reply_route_rejects_an_unconfigured_project_with_404_before_validating_body() {
         let (state, _auth, fake) = routed_advisor_state().await;
         let token = seed_agent(

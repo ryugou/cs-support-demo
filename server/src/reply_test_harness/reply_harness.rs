@@ -13,7 +13,7 @@ use super::llm_stub::LlmStub;
 use super::temp_dir::TempDir;
 use super::PROJECT_ID;
 use crate::agent::fixture::{issue_token, seed_agent, OPERATOR_SUB};
-use crate::agent::{AgentKind, AgentRegistry, OwnerRole};
+use crate::agent::{AgentKind, AgentRegistry, ExistingReplyKey, OwnerRole};
 use crate::api::{api_router, ApiState};
 use crate::config::{AppConfig, ProjectConfig};
 use crate::harness::audit::WormAuditLog;
@@ -46,14 +46,23 @@ impl ReplyHarness {
     }
 
     pub(crate) async fn start_with(fixture: Fixture, backend: LlmBackend) -> Self {
-        Self::start_projects(fixture, Vec::new(), backend).await
+        Self::start_projects(fixture, Vec::new(), backend, None).await
     }
 
     pub(crate) async fn start_with_other_projects(fixture: Fixture, others: Vec<Fixture>) -> Self {
-        Self::start_projects(fixture, others, LlmBackend::Stub).await
+        Self::start_projects(fixture, others, LlmBackend::Stub, None).await
     }
 
-    async fn start_projects(fixture: Fixture, others: Vec<Fixture>, backend: LlmBackend) -> Self {
+    pub(crate) async fn start_with_existing_keys(fixture: Fixture, keys: [&str; 2]) -> Self {
+        Self::start_projects(fixture, Vec::new(), LlmBackend::Stub, Some(keys)).await
+    }
+
+    async fn start_projects(
+        fixture: Fixture,
+        others: Vec<Fixture>,
+        backend: LlmBackend,
+        existing_keys: Option<[&str; 2]>,
+    ) -> Self {
         let store = GraphStore::default();
         fixture.seed(&store);
         for other in &others {
@@ -78,7 +87,10 @@ impl ReplyHarness {
         )
         .expect("build the production harness against the test doubles");
         let agents = AgentRegistry::new(client.clone());
-        let tokens = register_agents(&agents, &fake.store, &others).await;
+        let tokens = match existing_keys {
+            Some(keys) => bootstrap_existing_agents(&agents, keys).await,
+            None => register_agents(&agents, &fake.store, &others).await,
+        };
         let state = ApiState {
             config: Arc::new(config),
             harness: Arc::new(harness),
@@ -284,6 +296,21 @@ fn harness_config(
     );
     assert_eq!(config.projects[0].project_id, PROJECT_ID);
     config
+}
+
+async fn bootstrap_existing_agents(
+    agents: &AgentRegistry,
+    [urtect, homesec]: [&str; 2],
+) -> HashMap<String, String> {
+    let key = |value| ExistingReplyKey::from_secret(value).expect("a well-formed existing key");
+    agents
+        .bootstrap_existing_agents(&key(urtect), &key(homesec))
+        .await
+        .expect("bootstrap the existing agents");
+    HashMap::from([
+        (PROJECT_ID.to_owned(), urtect.to_owned()),
+        ("homesec".to_owned(), homesec.to_owned()),
+    ])
 }
 
 async fn register_agents(

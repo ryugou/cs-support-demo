@@ -8,6 +8,7 @@ use crate::model::GraphNode;
 use crate::proto::graphrag::NodeResult;
 use crate::vegapunk::VegapunkClient;
 
+mod bootstrap;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod registration;
@@ -15,7 +16,9 @@ mod registration;
 mod tests;
 mod token;
 
+pub use bootstrap::{BootstrapChange, BootstrappedAgent, ExistingAgentsBootstrap};
 pub use registration::NewAgent;
+pub use token::ExistingReplyKey;
 
 /// Name of the vegapunk schema that stores owner users and agents.
 pub const AGENT_SCHEMA: &str = "cs-support-agents";
@@ -88,10 +91,11 @@ impl FromStr for OwnerRole {
 /// User who owns agents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerUser {
-    /// Server-issued UUID v4 of the owner.
+    /// Stable identifier of the owner.
     pub user_id: String,
-    /// Google actor id (`google-sub:<sub>`) that identifies the owner.
-    pub google_actor_id: String,
+    /// Google actor id (`google-sub:<sub>`) that identifies the owner, absent for an operator
+    /// registered without a Google login until one is bound.
+    pub google_actor_id: Option<String>,
     /// Role of the owner.
     pub role: OwnerRole,
 }
@@ -222,22 +226,32 @@ impl OwnerUser {
             node.node_type == OWNER_TYPE && node.node_id == owner_node_id(user_id),
             "invalid owner record: unexpected node id or type"
         );
+        let google_actor_id = attributes.get("google_actor_id").cloned();
+        let role = required_attribute(attributes, "role")?.parse()?;
+        ensure!(
+            google_actor_id.as_deref().is_none_or(|id| !id.is_empty())
+                && (google_actor_id.is_some() || role == OwnerRole::Operator),
+            "invalid owner record: only an operator may lack a Google actor id"
+        );
         Ok(Self {
             user_id: user_id.to_owned(),
-            google_actor_id: required_attribute(attributes, "google_actor_id")?.to_owned(),
-            role: required_attribute(attributes, "role")?.parse()?,
+            google_actor_id,
+            role,
         })
     }
 
     fn to_node(&self) -> GraphNode {
+        let mut attributes = vec![
+            ("user_id".to_owned(), self.user_id.clone()),
+            ("role".to_owned(), self.role.as_str().to_owned()),
+        ];
+        if let Some(google_actor_id) = &self.google_actor_id {
+            attributes.push(("google_actor_id".to_owned(), google_actor_id.clone()));
+        }
         GraphNode {
             id: owner_node_id(&self.user_id),
             node_type: OWNER_TYPE.to_owned(),
-            attributes: vec![
-                ("user_id".to_owned(), self.user_id.clone()),
-                ("google_actor_id".to_owned(), self.google_actor_id.clone()),
-                ("role".to_owned(), self.role.as_str().to_owned()),
-            ],
+            attributes,
         }
     }
 }

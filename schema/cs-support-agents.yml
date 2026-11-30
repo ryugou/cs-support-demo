@@ -7,7 +7,7 @@ nodes:
   OwnerUser:
     attributes:
       user_id: { type: string, required: true }
-      google_actor_id: { type: string, required: true }
+      google_actor_id: { type: string }
       role: { type: string, required: true }
   Agent:
     attributes:

@@ -1,10 +1,18 @@
-use std::{fs, path::PathBuf};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use cs_support_mcp::agent::{Agent, AgentKind, AgentRegistry, NewAgent, OwnerRole, AGENT_SCHEMA};
+use cs_support_mcp::agent::{
+    Agent, AgentKind, AgentRegistry, ExistingAgentsBootstrap, ExistingReplyKey, NewAgent,
+    OwnerRole, AGENT_SCHEMA,
+};
 use cs_support_mcp::vegapunk::{read_cli_bearer_token, VegapunkClient};
 use serde_json::json;
+
+const DEFAULT_SCHEMA_FILE: &str = "../schema/cs-support-agents.yml";
+const URTECT_REPLY_KEY_ENV: &str = "URTECT_REPLY_API_KEY";
+const HOMESEC_REPLY_KEY_ENV: &str = "HOMESEC_REPLY_API_KEY";
 
 /// 所有ユーザ・エージェントの登録と応答 API トークンの発行を行う運用者向け CLI。
 #[derive(Debug, Parser)]
@@ -22,7 +30,11 @@ struct Args {
 #[derive(Debug, Subcommand)]
 enum Command {
     RegisterSchema {
-        #[arg(long, default_value = "../schema/cs-support-agents.yml")]
+        #[arg(long, default_value = DEFAULT_SCHEMA_FILE)]
+        schema_file: PathBuf,
+    },
+    BootstrapExistingAgents {
+        #[arg(long, default_value = DEFAULT_SCHEMA_FILE)]
         schema_file: PathBuf,
     },
     RegisterOwner {
@@ -68,12 +80,17 @@ async fn run(client: VegapunkClient, command: Command) -> Result<serde_json::Val
     let registry = AgentRegistry::new(client.clone());
     match command {
         Command::RegisterSchema { schema_file } => {
-            let schema_yaml = fs::read_to_string(&schema_file)
-                .with_context(|| format!("read schema file {}", schema_file.display()))?;
-            client
-                .create_or_update_schema(AGENT_SCHEMA, schema_yaml)
-                .await?;
+            register_schema(&client, &schema_file).await?;
             Ok(json!({ "schema": AGENT_SCHEMA }))
+        }
+        Command::BootstrapExistingAgents { schema_file } => {
+            let urtect_key = read_existing_key(URTECT_REPLY_KEY_ENV)?;
+            let homesec_key = read_existing_key(HOMESEC_REPLY_KEY_ENV)?;
+            register_schema(&client, &schema_file).await?;
+            let bootstrap = registry
+                .bootstrap_existing_agents(&urtect_key, &homesec_key)
+                .await?;
+            Ok(bootstrap_summary(&bootstrap))
         }
         Command::RegisterOwner { google_sub, role } => {
             let owner = registry.register_owner(&google_sub, role).await?;
@@ -109,6 +126,42 @@ async fn run(client: VegapunkClient, command: Command) -> Result<serde_json::Val
             }))
         }
     }
+}
+
+async fn register_schema(client: &VegapunkClient, schema_file: &Path) -> Result<()> {
+    let schema_yaml = fs::read_to_string(schema_file)
+        .with_context(|| format!("read schema file {}", schema_file.display()))?;
+    client
+        .create_or_update_schema(AGENT_SCHEMA, schema_yaml)
+        .await
+}
+
+fn read_existing_key(env_name: &str) -> Result<ExistingReplyKey> {
+    let value = std::env::var(env_name)
+        .ok()
+        .with_context(|| format!("{env_name} is not set or not valid Unicode"))?;
+    ExistingReplyKey::from_secret(&value).with_context(|| format!("invalid {env_name}"))
+}
+
+fn bootstrap_summary(bootstrap: &ExistingAgentsBootstrap) -> serde_json::Value {
+    let agents: Vec<_> = bootstrap
+        .agents
+        .iter()
+        .map(|bootstrapped| {
+            let mut summary = agent_summary(&bootstrapped.agent);
+            summary["change"] = json!(bootstrapped.change.as_str());
+            summary
+        })
+        .collect();
+    json!({
+        "schema": AGENT_SCHEMA,
+        "operator": {
+            "user_id": bootstrap.operator.user_id,
+            "google_login_bound": bootstrap.operator.google_actor_id.is_some(),
+            "change": bootstrap.operator_change.as_str(),
+        },
+        "agents": agents,
+    })
 }
 
 fn agent_summary(agent: &Agent) -> serde_json::Value {

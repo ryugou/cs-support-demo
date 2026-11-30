@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 
 const TOKEN_PREFIX: &str = "csat_";
 const TOKEN_RANDOM_BYTES: usize = 32;
-const TOKEN_ENCODED_LEN: usize = 43;
 const TOKEN_HASH_PREFIX: &str = "sha256:";
 const TOKEN_HASH_HEX_LEN: usize = 64;
 const TOKEN_FILE_MODE: u32 = 0o600;
@@ -56,6 +55,33 @@ impl AgentToken {
     }
 }
 
+/// Hash of a reply API key that a caller already holds, such as an existing LINE adapter key.
+pub struct ExistingReplyKey {
+    hash: String,
+}
+
+impl fmt::Debug for ExistingReplyKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExistingReplyKey(<redacted>)")
+    }
+}
+
+impl ExistingReplyKey {
+    /// Hashes `value` after trimming the surrounding whitespace, keeping only the hash.
+    ///
+    /// # Errors
+    /// Returns an error if the key is empty or cannot be read as an HTTP header string.
+    pub fn from_secret(value: &str) -> Result<Self> {
+        let hash = hash_presented_token(value.trim())
+            .context("invalid reply API key: expected a nonempty HTTP header value")?;
+        Ok(Self { hash })
+    }
+
+    pub(crate) fn hash(&self) -> &str {
+        &self.hash
+    }
+}
+
 fn create_token_file_without_following_symlinks(path: &Path) -> Result<File> {
     OpenOptions::new()
         .write(true)
@@ -77,12 +103,11 @@ fn hash_token_value(value: &str) -> String {
 }
 
 pub(crate) fn hash_presented_token(presented: &str) -> Option<String> {
-    let encoded = presented.strip_prefix(TOKEN_PREFIX)?;
-    let well_formed = encoded.len() == TOKEN_ENCODED_LEN
-        && encoded
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    well_formed.then(|| hash_token_value(presented))
+    is_well_formed_reply_key(presented).then(|| hash_token_value(presented))
+}
+
+fn is_well_formed_reply_key(value: &str) -> bool {
+    !value.trim().is_empty() && value.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~'))
 }
 
 pub(crate) fn is_token_hash(value: &str) -> bool {

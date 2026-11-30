@@ -399,7 +399,7 @@ fn the_schema_file_declares_every_attribute_the_registry_writes() {
     };
     let owner = OwnerUser {
         user_id: "u".into(),
-        google_actor_id: "g".into(),
+        google_actor_id: Some("g".into()),
         role: OwnerRole::Operator,
     };
     for node in [agent.to_node(), owner.to_node()] {
