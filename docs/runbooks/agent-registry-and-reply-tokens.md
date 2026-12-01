@@ -125,6 +125,8 @@ GitHub Actions のリポジトリ変数 `REPLY_AGENTS` に、応答 API を提�
 
 窓口ごとに `run-<name>-agent` サービスアカウント、`<name>-vegapunk-business` と `<name>-vegapunk-access` の Secret、監査用バケット `<GCP_PROJECT_ID>-<name>-audit` を用意します。実行サービスにはこの2つの Secret、LLM 用 Secret、専用バケットの権限を与えます。初期登録やスキーマ変更に使う運用者の資格情報は運用ジョブで使います。既存の `urtect` と `homesec` は、この2つの業務スキーマだけを許可した資格情報を共有します。
 
-応答サービスの ingress は internal です。呼び出し元のバックエンドに対象サービスの `roles/run.invoker` を与え、サービス URL を audience とする ID トークンを `X-Serverless-Authorization`、その窓口の応答トークンを `Authorization` に、それぞれ Bearer 形式で渡します。
+外部サイトのバックエンドは[共通の公開応答 API](public-reply-api.md)を呼びます。先方には対象エージェントの応答トークンを渡します。
+
+各窓口の内部サービスの ingress は internal です。共通 API や LINE のようにこれらを直接呼び出すサービスに、対象サービス単体の `roles/run.invoker` を与えます。サービス URL を audience とする ID トークンを `X-Serverless-Authorization`、その窓口の応答トークンを `Authorization` に、それぞれ Bearer 形式で渡します。
 
 公開資料の取り込みでは、先に対象スキーマへ製品を登録します。次に、全言語の公開資料を一つの UTF-8 JSONL にまとめ、専用の業務用トークンで `ingest_site_pages --project-id "$PROJECT_ID" --pages-file "$PAGES_FILE"` を実行します。各行に `url`、`title`、`language`、`fetched_at`、`sections`（各項目は `heading` と `text`）を入れます。単一製品のページではページの `product_models` を指定します。複数製品を載せる一覧では、各商品の記載を別々の節にし、各節の `product_models` にその商品の登録済みの型番を指定します。ページに指定した型番は全節に、節に指定した型番はその節だけに紐づきます。結果の `complete` と読み戻した文書・節の件数を確認し、再度 `--dry-run` を付けて未処理の節が0件であることを確認します。

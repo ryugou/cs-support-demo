@@ -7,12 +7,12 @@
 
 use crate::advisor::draftgen::{ClosingKind, DraftMeta};
 use crate::advisor::understand::ConditionKey;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// LINE quick reply 1件(design doc §3.3)。フィールド名は JSON 例(`label` / `message`)と
 /// 完全一致しているため `#[serde(rename = ...)]` は不要。
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QuickReplyItem {
     pub label: String,
     pub message: String,

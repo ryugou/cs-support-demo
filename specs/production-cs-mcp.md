@@ -139,6 +139,14 @@ marty の商品識別子はストアの商品 URL に使われている文字列
 - `[api] enabled = false` の config、または `--stdio` との併用では起動しません。
 - 通常の起動（`--reply-only` なし）は従来どおり、上記の OAuth と公開ドメインの設定を要求します。既存の `urtect` と `homesec` は通常の起動を続けます。
 
+### サイト連携用の公開応答 API
+
+サイトのバックエンドは全窓口共通の `POST /v1/projects/{project_id}/reply` を HTTPS で呼びます。公開サービスは毎回、読み取り専用の `cs-support-agents` で Bearer トークンの所属を照合します。運用時に登録した Cloud Run の宛先だけに、そのサービス専用の Google ID トークンと照合済みの応答トークンを送ります。各窓口も従来の認可を実行します。公開サービスには業務スキーマや LLM の鍵を付与しません。管理・MCP・OAuth・LINE の転送ルートは設けません。
+
+呼び出し元は認証済みの自社セッションから匿名の `end_user_id`（UUID v4）を割り当てます。初回はそれと `message` を送り、続きは直前に受け取った `conversation_token` を加えます。公開サービスは案件 ID と直近の履歴を暗号化・改ざん検知付きで封入し、その窓口・利用者・有効期間を照合します。生の案件 ID や呼び出し元が作った会話履歴は受け付けません。
+
+応答生成の前に、窓口ごとの分・日単位の受付数を専用 Cloud Storage オブジェクトの世代を指定して更新します。障害時は新しい回答を生成しません。未認証通信は本文や業務データに触れる前に制限します。詳細とクライアントの呼び出し例は [公開応答 API](../docs/runbooks/public-reply-api.md) を参照してください。
+
 ## 絶対前提
 
 `cs-support-mcp` は AuthN / AuthZ Harness を内包する CS domain MCP とする。

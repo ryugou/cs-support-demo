@@ -301,8 +301,16 @@ impl AgentRegistry {
         let Some(hash) = presented.and_then(token::hash_presented_token) else {
             return Err(ReplyAuthError::Unauthorized);
         };
+        self.authorize_reply_hash(&hash, project_id).await
+    }
+
+    pub(crate) async fn authorize_reply_hash(
+        &self,
+        hash: &str,
+        project_id: &str,
+    ) -> Result<Agent, ReplyAuthError> {
         let agent = self
-            .find_agent_by("token_hash", &hash)
+            .find_agent_by("token_hash", hash)
             .await
             .map_err(ReplyAuthError::Unavailable)?
             .ok_or(ReplyAuthError::Unauthorized)?;

@@ -68,6 +68,10 @@ name = "cs-support-mcp"
 path = "src/main.rs"
 
 [[bin]]
+name = "public_reply_api"
+path = "src/bin/public_reply_api.rs"
+
+[[bin]]
 name = "ingest_demo"
 path = "src/bin/ingest_demo.rs"
 
