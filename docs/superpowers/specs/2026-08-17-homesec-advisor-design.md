@@ -308,7 +308,7 @@ LLM 呼び出しはターンあたり最大 2 回(理解 + 生成)。定型応�
 
 - 同一イメージに `homesec_advisor` バイナリを追加(Dockerfile)。config は `server/config.homesec.toml`(project `homesec` 1 件、schema `homesec`、`[llm] enabled = true`、`[api] enabled = true`、営業時間 = 平日 10:00〜18:00 JST)
 - 新 Cloud Run service(CI の `RUN_SERVICES` へ追加する**前に** `gcloud run services create` で実体を作る。jobs も同様。未作成のまま CI に足すとデプロイ経路全体が NOT_FOUND で止まる):
-  - `homesec-advisor`: command `/usr/local/bin/homesec_advisor`。VPC connector 必要(vegapunk 到達)。env: `CS_SUPPORT_PUBLIC_DOMAIN`(advisor 自身の URL)、`CS_SUPPORT_GOOGLE_OAUTH_CLIENT_ID`(既存と同一の公開 client id)。Secret 注入: `CS_SUPPORT_ANSWER_API_KEY` ← 新 secret `homesec-answer-api-key`、`CS_SUPPORT_LLM_API_KEY` / `VEGAPUNK_BEARER_TOKEN` ← 既存 secret を共用
+  - `homesec-advisor`: command `/usr/local/bin/homesec_advisor`。VPC connector 必要(vegapunk 到達)。env: `CS_SUPPORT_PUBLIC_DOMAIN`(advisor 自身の URL)、`CS_SUPPORT_GOOGLE_OAUTH_CLIENT_ID`(既存と同一の公開 client id)。Secret 注入: `CS_SUPPORT_LLM_API_KEY` / `VEGAPUNK_BEARER_TOKEN` ← 既存 secret を共用
   - `homesec-line`: command `/usr/local/bin/line_adapter`、`--max-instances=1`、VPC connector 不要。env: `CS_ANSWER_API_URL`(advisor の reply URL)。Secret 注入: `CS_ANSWER_API_KEY` ← `homesec-answer-api-key`、`LINE_CHANNEL_SECRET` / `LINE_CHANNEL_ACCESS_TOKEN` ← 新 secret `homesec-line-channel-secret` / `homesec-line-channel-access-token`
 - 新 Cloud Run job: `ingest-homesec`(merge-schema と同じ VPC connector / SA / Secret 注入)
 - 新 secret は 3 件のみ: `homesec-answer-api-key`(`openssl rand -base64 32`)、`homesec-line-channel-secret` / `homesec-line-channel-access-token`(LINE Developers console 発行値)

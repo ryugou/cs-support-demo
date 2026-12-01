@@ -1,0 +1,22 @@
+name: cs-support-agents
+version: 1
+min_compatible: 1
+description: "Owner users and agents of CS projects, with reply API token hashes."
+
+nodes:
+  OwnerUser:
+    attributes:
+      user_id: { type: string, required: true }
+      google_actor_id: { type: string }
+      role: { type: string, required: true }
+  Agent:
+    attributes:
+      project_id: { type: string, required: true }
+      owner_user_id: { type: string, required: true }
+      schema: { type: string, required: true }
+      kind: { type: string, required: true }
+      display_name: { type: string, required: true }
+      support_project_id: { type: string }
+      token_hash: { type: string }
+
+edges: {}

@@ -13,10 +13,10 @@
 
 use crate::api::error_response;
 use crate::config::ManualSchemaKind;
+use crate::harness::authn::Actor;
 use crate::harness::{
     escalation_reply, prompt_input, Harness, RegisterKnownResolutionError, RequestContext,
 };
-use crate::oauth::VerifiedIdentity;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
@@ -575,20 +575,19 @@ fn resolved_limit(query_limit: Option<usize>) -> usize {
 /// 素通りしないようにする。
 async fn list_threads(
     State(state): State<AdminState>,
-    Extension(identity): Extension<VerifiedIdentity>,
+    Extension(actor): Extension<Actor>,
     Query(query): Query<ThreadsQuery>,
 ) -> Response {
-    if let Err(err) = state
+    if state
         .harness
-        .begin(&identity, &state.schema, state.manual_schema)
+        .begin(&actor, &state.schema, state.manual_schema)
+        .is_err()
     {
         tracing::warn!(
-            error = %format!("{err:#}"),
-            sub = %identity.sub,
             schema = %state.schema,
             "admin api: list_threads scope resolution failed"
         );
-        return error_response(StatusCode::FORBIDDEN, "forbidden", err.to_string());
+        return error_response(StatusCode::FORBIDDEN, "forbidden", "access denied");
     }
     let limit = resolved_limit(query.limit);
     let offset = match resolve_cursor_offset(query.cursor.as_deref()) {
@@ -617,21 +616,20 @@ async fn list_threads(
 /// 素通りしないようにする。
 async fn list_user_threads(
     State(state): State<AdminState>,
-    Extension(identity): Extension<VerifiedIdentity>,
+    Extension(actor): Extension<Actor>,
     Path(end_user_id): Path<String>,
     Query(query): Query<ThreadsQuery>,
 ) -> Response {
-    if let Err(err) = state
+    if state
         .harness
-        .begin(&identity, &state.schema, state.manual_schema)
+        .begin(&actor, &state.schema, state.manual_schema)
+        .is_err()
     {
         tracing::warn!(
-            error = %format!("{err:#}"),
-            sub = %identity.sub,
             schema = %state.schema,
             "admin api: list_user_threads scope resolution failed"
         );
-        return error_response(StatusCode::FORBIDDEN, "forbidden", err.to_string());
+        return error_response(StatusCode::FORBIDDEN, "forbidden", "access denied");
     }
     let limit = resolved_limit(query.limit);
     let offset = match resolve_cursor_offset(query.cursor.as_deref()) {
@@ -791,22 +789,20 @@ pub async fn fetch_thread_detail(
 /// （累積 signal・`preferred_contact_time`・`clarify_turns`）を併せて返す。
 async fn get_thread(
     State(state): State<AdminState>,
-    Extension(identity): Extension<VerifiedIdentity>,
+    Extension(actor): Extension<Actor>,
     Path(case_id): Path<String>,
 ) -> Response {
     let ctx = match state
         .harness
-        .begin(&identity, &state.schema, state.manual_schema)
+        .begin(&actor, &state.schema, state.manual_schema)
     {
         Ok(ctx) => ctx,
-        Err(err) => {
+        Err(_) => {
             tracing::warn!(
-                error = %format!("{err:#}"),
-                sub = %identity.sub,
                 schema = %state.schema,
                 "admin api: get_thread scope resolution failed"
             );
-            return error_response(StatusCode::FORBIDDEN, "forbidden", err.to_string());
+            return error_response(StatusCode::FORBIDDEN, "forbidden", "access denied");
         }
     };
 
@@ -876,9 +872,12 @@ fn turn_exists_in_case(turns: &[HashMap<String, String>], turn_id: &str) -> bool
 /// `manual` の慣習に倣う）。
 async fn create_correction(
     State(state): State<AdminState>,
-    Extension(identity): Extension<VerifiedIdentity>,
+    Extension(actor): Extension<Actor>,
     body: Result<Json<CorrectionRequest>, JsonRejection>,
 ) -> Response {
+    if !actor.role.can_register_known_resolution() {
+        return error_response(StatusCode::FORBIDDEN, "forbidden", "access denied");
+    }
     let req = match body {
         Ok(Json(req)) => req,
         Err(rejection) => {
@@ -892,17 +891,15 @@ async fn create_correction(
 
     let ctx = match state
         .harness
-        .begin(&identity, &state.schema, state.manual_schema)
+        .begin(&actor, &state.schema, state.manual_schema)
     {
         Ok(ctx) => ctx,
-        Err(err) => {
+        Err(_) => {
             tracing::warn!(
-                error = %format!("{err:#}"),
-                sub = %identity.sub,
                 schema = %state.schema,
                 "admin api: create_correction scope resolution failed"
             );
-            return error_response(StatusCode::FORBIDDEN, "forbidden", err.to_string());
+            return error_response(StatusCode::FORBIDDEN, "forbidden", "access denied");
         }
     };
 
@@ -1030,20 +1027,19 @@ fn resolved_days(query_days: Option<u32>) -> std::result::Result<u32, String> {
 /// 素通りしないようにする。
 async fn stats_summary(
     State(state): State<AdminState>,
-    Extension(identity): Extension<VerifiedIdentity>,
+    Extension(actor): Extension<Actor>,
     Query(query): Query<StatsQuery>,
 ) -> Response {
-    if let Err(err) = state
+    if state
         .harness
-        .begin(&identity, &state.schema, state.manual_schema)
+        .begin(&actor, &state.schema, state.manual_schema)
+        .is_err()
     {
         tracing::warn!(
-            error = %format!("{err:#}"),
-            sub = %identity.sub,
             schema = %state.schema,
             "admin api: stats_summary scope resolution failed"
         );
-        return error_response(StatusCode::FORBIDDEN, "forbidden", err.to_string());
+        return error_response(StatusCode::FORBIDDEN, "forbidden", "access denied");
     }
     let days = match resolved_days(query.days) {
         Ok(days) => days,
@@ -1628,6 +1624,11 @@ mod tests {
 
     async fn guarded_test_router() -> Router {
         let auth_state = crate::oauth::middleware::AuthState {
+            schema: "urtect".to_owned(),
+            store: crate::harness::knowledge::KnowledgeStore::new(Arc::new(
+                crate::vegapunk::VegapunkClient::connect_lazy("http://127.0.0.1:1", "test-token")
+                    .unwrap(),
+            )),
             verifier: Arc::new(crate::oauth::verifier::GoogleTokenVerifier::with_settings(
                 "test-client-id".to_string(),
                 dead_tokeninfo().await,
@@ -2298,7 +2299,7 @@ mod tests {
         let state = test_admin_state();
         let response = stats_summary(
             State(state),
-            Extension(supervisor_identity()),
+            Extension(supervisor_actor()),
             Query(StatsQuery {
                 days: Some(100_000_000),
             }),
@@ -2320,9 +2321,11 @@ mod tests {
         assert!(text.contains("turn-7"));
     }
 
-    fn supervisor_identity() -> VerifiedIdentity {
-        VerifiedIdentity {
-            sub: "admin-test-user".to_string(),
+    fn supervisor_actor() -> Actor {
+        Actor {
+            sub: "google-sub:admin-test-user".to_string(),
+            role: crate::harness::authn::Role::Supervisor,
+            allowed_schemas: vec!["urtect".to_owned()],
             email: "admin-test-user@example.com".to_string(),
         }
     }
@@ -2352,12 +2355,8 @@ mod tests {
             answer: "回答文".to_string(),
             rationale_text,
         };
-        let response = create_correction(
-            State(state),
-            Extension(supervisor_identity()),
-            Ok(Json(req)),
-        )
-        .await;
+        let response =
+            create_correction(State(state), Extension(supervisor_actor()), Ok(Json(req))).await;
         assert_eq!(
             response.status(),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2423,7 +2422,7 @@ mod tests {
 
         let response = list_threads(
             State(state.clone()),
-            Extension(supervisor_identity()),
+            Extension(supervisor_actor()),
             Query(ThreadsQuery {
                 limit: None,
                 cursor: None,
@@ -2438,7 +2437,7 @@ mod tests {
 
         let response = list_user_threads(
             State(state.clone()),
-            Extension(supervisor_identity()),
+            Extension(supervisor_actor()),
             Path("eu-1".to_string()),
             Query(ThreadsQuery {
                 limit: None,
@@ -2454,7 +2453,7 @@ mod tests {
 
         let response = stats_summary(
             State(state),
-            Extension(supervisor_identity()),
+            Extension(supervisor_actor()),
             Query(StatsQuery { days: None }),
         )
         .await;
@@ -2491,7 +2490,7 @@ mod tests {
         let state = test_admin_state();
         let response = list_threads(
             State(state),
-            Extension(supervisor_identity()),
+            Extension(supervisor_actor()),
             Query(ThreadsQuery {
                 limit: None,
                 cursor: Some("not valid base64!!".to_string()),
@@ -2510,7 +2509,7 @@ mod tests {
         let state = test_admin_state();
         let response = list_user_threads(
             State(state),
-            Extension(supervisor_identity()),
+            Extension(supervisor_actor()),
             Path("eu-1".to_string()),
             Query(ThreadsQuery {
                 limit: None,
@@ -2691,7 +2690,7 @@ mod tests {
         //
         // `test_admin_state()` は `knowledge: None`（1517行目付近のコメント）なので、実ルート
         // `/threads` に解決された場合、`list_threads` ハンドラの手前、
-        // `Extension<VerifiedIdentity>` の抽出（本来は `require_google_auth` が挿入する拡張）で
+        // `Extension<Actor>` の抽出（本来は `require_google_auth` が挿入する拡張）で
         // 失敗し 500 になる（axum 0.8 の `MissingExtension` rejection は
         // `#[status = INTERNAL_SERVER_ERROR]` で定義されている。実行して実測済み）。
         // 500 という具体値そのものが今回固定したい不変条件ではない
@@ -2717,7 +2716,7 @@ mod tests {
                 real,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "measured value: with no auth layer, /threads resolves but then fails to extract \
-                 Extension<VerifiedIdentity> (axum's MissingExtension rejection is 500); a 401 \
+                 Extension<Actor> (axum's MissingExtension rejection is 500); a 401 \
                  here would mean this test accidentally exercised require_google_auth instead of \
                  route resolution"
             );

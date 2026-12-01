@@ -53,6 +53,7 @@ COPY server/proto ./proto
 COPY server/src ./src
 RUN cargo build --release --locked \
     --bin cs-support-mcp \
+    --bin manage_agents \
     --bin ingest_demo \
     --bin verify_demo \
     --bin ingest_rules \
@@ -72,6 +73,7 @@ FROM debian:bookworm-slim
 
 WORKDIR /app/server
 COPY --from=builder /app/server/target/release/cs-support-mcp /usr/local/bin/cs-support-mcp
+COPY --from=builder /app/server/target/release/manage_agents /usr/local/bin/manage_agents
 COPY --from=builder /app/server/target/release/ingest_demo /usr/local/bin/ingest_demo
 COPY --from=builder /app/server/target/release/verify_demo /usr/local/bin/verify_demo
 COPY --from=builder /app/server/target/release/ingest_rules /usr/local/bin/ingest_rules

@@ -1,10 +1,12 @@
+mod agent_tokens;
 mod conversation;
+mod existing_agents;
 pub(crate) mod fake_vegapunk;
 mod fixture;
 pub(crate) mod llm_stub;
 mod name_confirmation;
 mod reply_harness;
-mod temp_dir;
+pub(crate) mod temp_dir;
 mod tests;
 
 pub(crate) use conversation::Turn;

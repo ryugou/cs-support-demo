@@ -19,14 +19,18 @@ use crate::advisor::draftgen::{self, DraftMode};
 use crate::advisor::materials::{self, AdvisorMaterial};
 use crate::advisor::quick_replies::{self, QuickReplyItem};
 use crate::advisor::understand::{self, ConditionKey};
-use crate::api::{authorize, validate, HistoryEntry, HistoryRole, ReplyRequest};
+use crate::agent::{AgentKind, AgentRegistry, ReplyAuthError};
+use crate::api::{
+    agent_forbidden_response, agent_registry_unavailable, authorize_agent, served_project,
+    validate, HistoryEntry, HistoryRole, ReplyRequest,
+};
 use crate::config::AppConfig;
+use crate::harness::authn::ServicePrincipal;
 use crate::harness::egress::NgDictionary;
 use crate::harness::reply::{ReplyHistoryRole, ReplyHistoryTurn};
 use crate::harness::time_pref;
 use crate::harness::{CaseConvState, Harness};
 use crate::llm::AnthropicClient;
-use crate::oauth::VerifiedIdentity;
 use crate::vegapunk::VegapunkClient;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
@@ -72,9 +76,8 @@ pub struct AdvisorApiState {
     pub ng: Arc<NgDictionary>,
     /// `materials::gather_materials` 用（`Clone` は安価、`vegapunk.rs` 参照）。
     pub vegapunk: VegapunkClient,
-    /// env `CS_SUPPORT_ANSWER_API_KEY` の値。ログ・Debug 出力に含めないため、この構造体は
-    /// `Debug` を derive しない。
-    pub api_key: String,
+    /// エージェントごとの応答トークンと CS サポートモードの連携先を照合する名簿。
+    pub agents: AgentRegistry,
     /// 製品カード画像の同梱ディレクトリ（解決済み絶対パス。`cards::select_cards` と
     /// `ServeDir` の両方が同じパスを参照する）。
     pub images_dir: PathBuf,
@@ -119,16 +122,6 @@ pub fn advisor_api_router(state: AdvisorApiState) -> Router {
     Router::new()
         .route("/{project_id}/api/reply", post(advisor_reply_handler))
         .with_state(state)
-}
-
-/// advisor が支える案件は監査主体を持たない固定の service identity として扱う
-/// （`crate::api::service_principal` と同じ発想。advisor は Google 認証を持たないため、
-/// `RequestContext.actor` は「advisor answer-api 経由の呼び出しである」ことだけを表す）。
-fn advisor_service_principal() -> VerifiedIdentity {
-    VerifiedIdentity {
-        sub: "service:homesec-answer-api".to_string(),
-        email: "homesec-answer-api@cs-support.internal".to_string(),
-    }
 }
 
 /// design doc §6 手順4「会話履歴の要約」の組み立て。`history` は時系列昇順（古い→新しい）で
@@ -512,7 +505,7 @@ fn convert_history_for_support(history: &[HistoryEntry]) -> Vec<ReplyHistoryTurn
 /// (呼び出し元 `advisor_reply_handler` が `support_turn_error_response` へ変換する)。
 async fn run_cs_support_mode_turn(
     state: &AdvisorApiState,
-    identity: &VerifiedIdentity,
+    principal: ServicePrincipal,
     message: &str,
     history: &[HistoryEntry],
     end_user_id: Option<&str>,
@@ -528,7 +521,7 @@ async fn run_cs_support_mode_turn(
         &state.support_harness,
         &state.support_tools,
         &state.config.api,
-        identity,
+        principal,
         &state.support_schema,
         state.support_manual_schema,
         message,
@@ -655,25 +648,27 @@ async fn advisor_reply_handler(
     body: Result<Json<ReplyRequest>, JsonRejection>,
 ) -> Response {
     // 手順1: 認可・project 解決・入力検証。
-    if !authorize(&headers, &state.api_key) {
-        return crate::api::error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "missing or invalid Authorization: Bearer <API key> header",
-        );
-    }
-    let Some(project) = state
-        .config
-        .projects
-        .iter()
-        .find(|p| p.project_id == project_id)
-    else {
-        return crate::api::error_response(
-            StatusCode::NOT_FOUND,
-            "unknown_project",
-            format!("no project configured for project_id={project_id}"),
-        );
+    let agent = match authorize_agent(&state.agents, &headers, &project_id).await {
+        Ok(agent) => agent,
+        Err(response) => return *response,
     };
+    let project = match served_project(&state.config, &agent, AgentKind::Advisor) {
+        Ok(project) => project,
+        Err(response) => return *response,
+    };
+    match state
+        .agents
+        .authorize_support_link(&agent, &state.support_schema)
+        .await
+    {
+        Ok(_) => {}
+        Err(ReplyAuthError::Unauthorized | ReplyAuthError::Forbidden) => {
+            return agent_forbidden_response(&project_id);
+        }
+        Err(ReplyAuthError::Unavailable(err)) => {
+            return agent_registry_unavailable(&err, &project_id);
+        }
+    }
     let req = match body {
         Ok(Json(req)) => req,
         Err(rejection) => {
@@ -688,10 +683,10 @@ async fn advisor_reply_handler(
         return crate::api::error_response(StatusCode::BAD_REQUEST, "invalid_request", message);
     }
 
-    let identity = advisor_service_principal();
+    let principal = ServicePrincipal::HomesecAnswerApi;
     let ctx = match state
         .harness
-        .begin(&identity, &project.schema, project.manual_schema)
+        .begin_service(principal, &project.schema, project.manual_schema)
     {
         Ok(ctx) => ctx,
         Err(err) => {
@@ -804,7 +799,7 @@ async fn advisor_reply_handler(
             } else {
                 cs_support::peek_conv_state(
                     &state.support_harness,
-                    &identity,
+                    principal,
                     &state.support_schema,
                     state.support_manual_schema,
                     &advisor_attrs.support_case_id,
@@ -896,7 +891,7 @@ async fn advisor_reply_handler(
                 ),
                 AdvisorAction::SupportMode => match run_cs_support_mode_turn(
                     &state,
-                    &identity,
+                    principal,
                     &req.message,
                     history,
                     req.end_user_id.as_deref(),
@@ -1183,7 +1178,9 @@ fn log_turn_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::fixture::seed_agent;
     use crate::config::{LlmConfig, ManualSchemaKind};
+    use crate::reply_test_harness::fake_vegapunk::{FakeVegapunk, GraphStore};
 
     // ---- first_turn_from_case ----
 
@@ -2422,8 +2419,22 @@ mod tests {
         }
     }
 
+    async fn routed_advisor_state() -> (AdvisorApiState, String, FakeVegapunk) {
+        let fake = FakeVegapunk::start(GraphStore::default()).await;
+        seed_agent(&fake.store, "urtect", "urtect", AgentKind::CsSupport, None);
+        let token = seed_agent(
+            &fake.store,
+            "homesec",
+            "homesec",
+            AgentKind::Advisor,
+            Some("urtect"),
+        );
+        let mut state = advisor_test_state(None);
+        state.agents = crate::agent::fixture::registry_at(&fake.endpoint);
+        (state, format!("Bearer {token}"), fake)
+    }
+
     fn advisor_test_state(
-        api_key: &str,
         knowledge: Option<crate::harness::knowledge::KnowledgeStore>,
     ) -> AdvisorApiState {
         let toml = r#"
@@ -2462,7 +2473,7 @@ clarify_max_turns = 3
                 .unwrap(),
             ),
             vegapunk,
-            api_key: api_key.to_string(),
+            agents: crate::agent::fixture::registry_at("http://vegapunk.invalid:6840"),
             images_dir,
             public_host: "advisor.example.com".to_string(),
             support_harness: Arc::new(advisor_test_harness(None)),
@@ -2507,43 +2518,119 @@ clarify_max_turns = 3
     }
 
     #[tokio::test]
-    async fn reply_route_rejects_missing_authorization_with_401() {
-        let router = advisor_api_router(advisor_test_state("correct-key", None));
-        let (status, body) = oneshot_json(
-            router,
-            "POST",
-            "/homesec/api/reply",
+    async fn reply_route_rejects_missing_or_invalid_tokens_with_401() {
+        let (state, auth, fake) = routed_advisor_state().await;
+        for header in [
             None,
-            r#"{"message":"こんにちは"}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body["error"], "unauthorized");
+            Some("Bearer wrong-key"),
+            Some("Bearer legacy-shared-answer-api-key"),
+            Some(auth.replace("Bearer", "Basic").as_str()),
+        ] {
+            let (status, body) = oneshot_json(
+                advisor_api_router(state.clone()),
+                "POST",
+                "/homesec/api/reply",
+                header,
+                r#"{"message":"こんにちは"}"#,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{header:?}");
+            assert_eq!(body["error"], "unauthorized");
+        }
+        assert!(fake.store.queried_node_types().iter().all(|t| t == "Agent"));
     }
 
+    /// CS Support のトークンは advisor の応答 API では業務データの読み書き前に 403 になる。
     #[tokio::test]
-    async fn reply_route_rejects_mismatched_api_key_with_401() {
-        let router = advisor_api_router(advisor_test_state("correct-key", None));
+    async fn reply_route_rejects_the_cs_support_token_with_403_before_reading_cases() {
+        let (state, _auth, fake) = routed_advisor_state().await;
+        let cs = seed_agent(&fake.store, "urtect", "urtect", AgentKind::CsSupport, None);
         let (status, body) = oneshot_json(
-            router,
+            advisor_api_router(state),
             "POST",
             "/homesec/api/reply",
-            Some("Bearer wrong-key"),
+            Some(&format!("Bearer {cs}")),
+            "{ not json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "forbidden");
+        assert!(fake.store.queried_node_types().iter().all(|t| t == "Agent"));
+    }
+
+    /// 連携先の CS Support が別所有者になった advisor は、案件を読む前に 403 で止まる。
+    #[tokio::test]
+    async fn reply_route_rejects_a_support_link_to_another_owner_with_403() {
+        let (state, auth, fake) = routed_advisor_state().await;
+        let id = crate::harness::knowledge::harness_node_id("cs-support-agents", "Agent", "urtect");
+        let mut node = fake.store.node(&id).expect("seeded support agent");
+        node.attributes
+            .insert("owner_user_id".into(), "another-owner".into());
+        fake.store
+            .upsert_node(&node.node_id, &node.node_type, node.attributes);
+        let (status, body) = oneshot_json(
+            advisor_api_router(state),
+            "POST",
+            "/homesec/api/reply",
+            Some(auth.as_str()),
             r#"{"message":"こんにちは"}"#,
         )
         .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body["error"], "unauthorized");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "forbidden");
+        assert!(fake.store.queried_node_types().iter().all(|t| t == "Agent"));
     }
 
     #[tokio::test]
-    async fn reply_route_rejects_unknown_project_with_404_before_validating_body() {
-        let router = advisor_api_router(advisor_test_state("correct-key", None));
+    async fn reply_route_accepts_the_bootstrapped_existing_key_and_rejects_the_cs_key() {
+        use crate::agent::ExistingReplyKey;
+        let (urtect, homesec) = (
+            "existing-urtect-line-key-0123456789abcdef",
+            "existing-homesec-line-key+/=0123456789abc",
+        );
+        let fake = FakeVegapunk::start(GraphStore::default()).await;
+        let mut state = advisor_test_state(None);
+        state.agents = crate::agent::fixture::registry_at(&fake.endpoint);
+        let key = |value| ExistingReplyKey::from_secret(value).expect("a well-formed key");
+        state
+            .agents
+            .bootstrap_existing_agents(&key(urtect), &key(homesec))
+            .await
+            .expect("bootstrap the existing agents");
+        let before = fake.store.queried_node_types().len();
+        for (token, expected) in [
+            (homesec, StatusCode::BAD_REQUEST),
+            (urtect, StatusCode::FORBIDDEN),
+        ] {
+            let (status, body) = oneshot_json(
+                advisor_api_router(state.clone()),
+                "POST",
+                "/homesec/api/reply",
+                Some(&format!("Bearer {token}")),
+                r#"{"message":"   "}"#,
+            )
+            .await;
+            assert_eq!(status, expected, "{body}");
+        }
+        let queried = fake.store.queried_node_types().split_off(before);
+        assert!(queried.iter().all(|t| t == "Agent"), "{queried:?}");
+    }
+
+    #[tokio::test]
+    async fn reply_route_rejects_an_unconfigured_project_with_404_before_validating_body() {
+        let (state, _auth, fake) = routed_advisor_state().await;
+        let token = seed_agent(
+            &fake.store,
+            "no-such-project",
+            "adv-x",
+            AgentKind::Advisor,
+            Some("urtect"),
+        );
         let (status, body) = oneshot_json(
-            router,
+            advisor_api_router(state),
             "POST",
             "/no-such-project/api/reply",
-            Some("Bearer correct-key"),
+            Some(&format!("Bearer {token}")),
             "{ not json",
         )
         .await;
@@ -2553,12 +2640,13 @@ clarify_max_turns = 3
 
     #[tokio::test]
     async fn reply_route_rejects_empty_message_with_400() {
-        let router = advisor_api_router(advisor_test_state("correct-key", None));
+        let (state, auth, _fake) = routed_advisor_state().await;
+        let router = advisor_api_router(state);
         let (status, body) = oneshot_json(
             router,
             "POST",
             "/homesec/api/reply",
-            Some("Bearer correct-key"),
+            Some(auth.as_str()),
             r#"{"message":"   "}"#,
         )
         .await;
@@ -2575,12 +2663,13 @@ clarify_max_turns = 3
 
     #[tokio::test]
     async fn reply_route_rejects_malformed_json_with_400() {
-        let router = advisor_api_router(advisor_test_state("correct-key", None));
+        let (state, auth, _fake) = routed_advisor_state().await;
+        let router = advisor_api_router(state);
         let (status, body) = oneshot_json(
             router,
             "POST",
             "/homesec/api/reply",
-            Some("Bearer correct-key"),
+            Some(auth.as_str()),
             "{ not json",
         )
         .await;
@@ -2594,12 +2683,13 @@ clarify_max_turns = 3
     /// LLM Call #1 に到達する前に短絡するため、ネットワーク無しで検証できる。
     #[tokio::test]
     async fn reply_route_returns_500_without_leaking_internal_error_when_knowledge_unavailable() {
-        let router = advisor_api_router(advisor_test_state("correct-key", None));
+        let (state, auth, _fake) = routed_advisor_state().await;
+        let router = advisor_api_router(state);
         let (status, body) = oneshot_json(
             router,
             "POST",
             "/homesec/api/reply",
-            Some("Bearer correct-key"),
+            Some(auth.as_str()),
             r#"{"message":"玄関の防犯が心配です"}"#,
         )
         .await;
@@ -2616,13 +2706,13 @@ clarify_max_turns = 3
         );
     }
 
-    /// `advisor_service_principal` / `advisor_test_harness` の schema と
+    /// `ServicePrincipal::HomesecAnswerApi` / `advisor_test_harness` の schema と
     /// `advisor_test_state` の project schema が一致していること(`Harness::begin` が
     /// `scope::resolve_scope` で弾かないこと)の前提を、`ManualSchemaKind` の parse も含めて
     /// 固定する回帰テスト。
     #[tokio::test]
     async fn advisor_test_state_project_uses_manual_v1_schema() {
-        let state = advisor_test_state("correct-key", None);
+        let state = advisor_test_state(None);
         assert_eq!(state.config.projects[0].schema, "homesec");
         assert!(matches!(
             state.config.projects[0].manual_schema,
@@ -2743,7 +2833,7 @@ clarify_max_turns = 3
         support_schema: &str,
         allowlist_models: Vec<&str>,
     ) -> AdvisorApiState {
-        let mut state = advisor_test_state("correct-key", None);
+        let mut state = advisor_test_state(None);
         let dir = std::env::temp_dir().join(format!(
             "advisor-api-support-harness-{}",
             uuid::Uuid::new_v4()
@@ -2813,12 +2903,12 @@ clarify_max_turns = 3
         // run_support_turn が正しく state.support_schema("urtect")を渡していなければ
         // harness.begin の resolve_scope で Err になる。
         let state = support_mode_test_state("urtect", vec!["ADC-V724"]);
-        let identity = advisor_service_principal();
+        let principal = ServicePrincipal::HomesecAnswerApi;
         let mut attrs = base_advisor_attrs();
 
         let outcome = run_cs_support_mode_turn(
             &state,
-            &identity,
+            principal,
             "ADC-V999は使えますか",
             &[],
             None,
@@ -2833,13 +2923,13 @@ clarify_max_turns = 3
     #[tokio::test]
     async fn run_cs_support_mode_turn_passes_none_when_support_case_id_is_empty() {
         let state = support_mode_test_state("urtect", vec!["ADC-V724"]);
-        let identity = advisor_service_principal();
+        let principal = ServicePrincipal::HomesecAnswerApi;
         let mut attrs = base_advisor_attrs();
         assert_eq!(attrs.support_case_id, "", "precondition: no CS case yet");
 
         let outcome = run_cs_support_mode_turn(
             &state,
-            &identity,
+            principal,
             "ADC-V999は使えますか",
             &[],
             None,
@@ -2864,13 +2954,13 @@ clarify_max_turns = 3
     #[tokio::test]
     async fn run_cs_support_mode_turn_passes_some_when_support_case_id_is_present() {
         let state = support_mode_test_state("urtect", vec!["ADC-V724"]);
-        let identity = advisor_service_principal();
+        let principal = ServicePrincipal::HomesecAnswerApi;
         let mut attrs = base_advisor_attrs();
         attrs.support_case_id = "case-existing-abc".to_string();
 
         let outcome = run_cs_support_mode_turn(
             &state,
-            &identity,
+            principal,
             "ADC-V999は使えますか",
             &[],
             None,
@@ -2898,12 +2988,12 @@ clarify_max_turns = 3
         // 書き戻すこと。この harness は質問側ゲートで OutOfScope 短絡するので、期待値は
         // "support_out_of_scope"。
         let state = support_mode_test_state("urtect", vec!["ADC-V724"]);
-        let identity = advisor_service_principal();
+        let principal = ServicePrincipal::HomesecAnswerApi;
         let mut attrs = base_advisor_attrs();
 
         let outcome = run_cs_support_mode_turn(
             &state,
-            &identity,
+            principal,
             "ADC-V999は使えますか",
             &[],
             None,

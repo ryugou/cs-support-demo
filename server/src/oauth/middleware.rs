@@ -1,57 +1,28 @@
-use super::verifier::GoogleTokenVerifier;
-use super::AuthError;
+use std::sync::Arc;
+
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{extract::Request, middleware::Next};
-use std::sync::Arc;
 
-/// `/{project_id}/mcp` を包む認証ミドルウェアの状態。
-///
-/// 2026-07 改訂 / 自前トークン発行の廃止:
-/// 一時期このサービスは自前の署名付きアクセストークンを発行し、ここでその署名を
-/// 検証していた。トークンの寿命・失効・鍵管理を自前で抱える設計を撤回したため、
-/// クライアントが提示する Bearer は **Google が発行したアクセストークン**に戻った。
-/// したがって検証も Google tokeninfo への照会（`GoogleTokenVerifier`）に戻る。
-///
-/// この形の代償と利点:
-/// - 代償: リクエスト経路が Google への RTT と障害に晒される。`GoogleTokenVerifier`
-///   の TTL キャッシュがこれを緩和する。
-/// - 代償: トークンに project_id を載せられないため、**ある project 向けに取得した
-///   トークンがこのサーバの全 project の endpoint で通る**（`authserver` の
-///   モジュールコメント参照）。旧実装の `aud` 照合はここで失われている。
-/// - 利点: 失効が Google 側の操作でそのまま効く。こちらは失効台帳を持たない。
-/// - 利点: **このミドルウェア自体は**署名鍵に依存しない（検証は Google tokeninfo のみ）。
-///   ただし**リフレッシュ経路（`authserver::token_from_refresh`）は署名鍵に依存する**ので、
-///   「再起動で利用者がログアウトしない」は署名鍵が同一である場合に限る。鍵が起動ごとに
-///   変わると、アクセストークンが切れた時点の refresh が `invalid_grant` で落ちて再ログインに
-///   なる（`signing.rs` のモジュールコメント参照）。
-///
-/// `verifier` は project 間で共有する（Google の client_id 単位の検証であり
-/// project 非依存）。`resource_metadata_url` は project ごとに異なるため、
-/// project 単位で `AuthState` を構築して layer する（main.rs 側の責務）。
+use super::verifier::GoogleTokenVerifier;
+use super::AuthError;
+use crate::harness::knowledge::KnowledgeStore;
+
+/// Holds the Google verifier and project-specific grant reader for protected routes.
 #[derive(Clone)]
 pub struct AuthState {
+    /// The actor allowlist reader.
+    pub store: KnowledgeStore,
+    /// The project schema selected by the server route.
+    pub schema: String,
+    /// The verifier for Google access tokens issued to the configured OAuth client.
     pub verifier: Arc<GoogleTokenVerifier>,
     /// この保護リソースのメタデータ URL（401 の WWW-Authenticate に載せる）。
     pub resource_metadata_url: String,
 }
 
-/// `/{project_id}/mcp` を包む認証ミドルウェア。
-///
-/// - Bearer 無し / 検証失敗（無効・期限切れ・aud 不一致・email 未検証）
-///   → 401 + `WWW-Authenticate`（Claude 側の OAuth 発見フローのトリガ。RFC 9728 準拠）。
-/// - Google 到達不能 → 503。**401 に倒さない**。到達できないことは「トークンが
-///   無効である」ことの証拠ではなく、401 を返すとクライアントは再ログインを
-///   試み、Google 障害が全利用者の強制ログアウトに化ける。
-/// - 成功 → 検証済み identity（安定した `sub` + 認証時点の email）を `request.extensions` に
-///   注入して次のハンドラへ渡す。
-///   下流の `Harness::begin` はこの extensions を読み、Authorization ヘッダを直接見ない。
-///
-/// 失敗理由は分類（missing_bearer / empty_bearer / invalid_token）のみを
-/// tracing に残す。トークン文字列そのものは絶対にログしない（漏洩防止）。
-/// `GoogleTokenVerifier` が返すメッセージもトークン本体を含まない
-/// （`verifier.rs` の `describe_transport_error` / `sanitize_url` 参照）。
+/// Authenticates the Google bearer and requires a current grant for the requested project.
 pub async fn require_google_auth(
     State(state): State<AuthState>,
     mut request: Request,
@@ -80,10 +51,24 @@ pub async fn require_google_auth(
     };
 
     match state.verifier.verify(&token).await {
-        Ok(identity) => {
-            request.extensions_mut().insert(identity);
-            next.run(request).await
-        }
+        Ok(identity) => match state
+            .store
+            .lookup_google_actor(&state.schema, identity)
+            .await
+        {
+            Ok(Some(actor)) => {
+                request.extensions_mut().insert(actor);
+                next.run(request).await
+            }
+            Ok(None) => {
+                tracing::info!(reason = "unregistered_actor", "authorization denied");
+                StatusCode::FORBIDDEN.into_response()
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to read Google actor allowlist");
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+        },
         Err(AuthError::Invalid(msg)) => {
             tracing::info!(reason = "invalid_token", error = %msg, "auth rejected");
             unauthorized(&state.resource_metadata_url, true)
@@ -176,6 +161,8 @@ fn unauthorized(resource_metadata_url: &str, credentials_presented: bool) -> Res
 
 #[cfg(test)]
 mod tests {
+    mod allowlist;
+
     use super::*;
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
@@ -185,7 +172,9 @@ mod tests {
     use std::time::Duration;
     use tower::ServiceExt;
 
-    use crate::oauth::VerifiedIdentity;
+    use crate::harness::authn::Actor;
+    use crate::reply_test_harness::fake_vegapunk::{FakeVegapunk, GraphStore};
+    use crate::vegapunk::VegapunkClient;
 
     const GOOGLE_CLIENT_ID: &str = "google-client-id.apps.googleusercontent.com";
 
@@ -223,7 +212,21 @@ mod tests {
     }
 
     fn app_with(tokeninfo_url: String) -> Router {
-        let state = AuthState {
+        app_with_store(tokeninfo_url, "http://127.0.0.1:1")
+    }
+
+    fn app_with_store(tokeninfo_url: String, endpoint: &str) -> Router {
+        let store = KnowledgeStore::new(Arc::new(
+            VegapunkClient::connect_lazy(endpoint, "test-token").unwrap(),
+        ));
+        let state = test_auth_state(tokeninfo_url, store);
+        protected_actor_router(state)
+    }
+
+    fn test_auth_state(tokeninfo_url: String, store: KnowledgeStore) -> AuthState {
+        AuthState {
+            schema: "urtect".to_owned(),
+            store,
             verifier: Arc::new(GoogleTokenVerifier::with_settings(
                 GOOGLE_CLIENT_ID.to_string(),
                 tokeninfo_url,
@@ -232,14 +235,17 @@ mod tests {
             )),
             resource_metadata_url: "https://h/.well-known/oauth-protected-resource/urtect/mcp"
                 .into(),
-        };
+        }
+    }
+
+    fn protected_actor_router(state: AuthState) -> Router {
         Router::new()
             // 認証を通ったハンドラが、注入された identity を実際に読めることまで
             // 確認する（extensions への注入が抜けても 200 になってしまうため）。
             .route(
                 "/urtect/mcp",
                 get(|req: axum::extract::Request| async move {
-                    match req.extensions().get::<VerifiedIdentity>() {
+                    match req.extensions().get::<Actor>() {
                         Some(id) => format!("ok:{}", id.sub),
                         None => "ok:no-identity".to_string(),
                     }
@@ -279,14 +285,22 @@ mod tests {
     /// Google が発行したトークンで通り、identity が下流に届くこと。
     /// 自前トークン発行を廃止した後の**正常系そのもの**である。
     #[tokio::test]
-    async fn a_google_token_is_accepted_and_injects_identity() {
-        let app = app_with(spawn_tokeninfo(VALID_TOKENINFO).await);
+    async fn a_registered_google_token_injects_the_authorized_actor() {
+        let graph = FakeVegapunk::start(GraphStore::default()).await;
+        allowlist::seed_grant(
+            &graph.store,
+            "member",
+            "1122334455",
+            "urtect",
+            Some("operator"),
+        );
+        let app = app_with_store(spawn_tokeninfo(VALID_TOKENINFO).await, &graph.endpoint);
         let res = get_with_bearer(app, "google-access-token").await;
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&bytes), "ok:1122334455");
+        assert_eq!(String::from_utf8_lossy(&bytes), "ok:google-sub:1122334455");
     }
 
     /// `aud` が別の OAuth クライアント宛のトークンは 401。これが無いと、

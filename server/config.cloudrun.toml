@@ -87,9 +87,8 @@ enabled = true
 max_tokens = 600
 
 # 応答生成 API（POST /{project_id}/api/reply）。LINE アダプタ等の外部呼び出し用。
-# 認証キーは env CS_SUPPORT_ANSWER_API_KEY（Secret Manager injection）から注入する。
-# enabled = true で鍵が未設定・空文字の場合は起動時 fail closed で失敗する
-# （server/src/main.rs の起動時検査）。
+# 認証は vegapunk の cs-support-agents に登録したエージェント別トークンで行う
+# （docs/runbooks/agent-registry-and-reply-tokens.md）。
 [api]
 enabled = true
 clarify_max_turns = 3

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,16 +12,17 @@ use super::fixture::Fixture;
 use super::llm_stub::LlmStub;
 use super::temp_dir::TempDir;
 use super::PROJECT_ID;
+use crate::agent::fixture::{issue_token, seed_agent, OPERATOR_SUB};
+use crate::agent::{AgentKind, AgentRegistry, ExistingReplyKey, OwnerRole};
 use crate::api::{api_router, ApiState};
 use crate::config::{AppConfig, ProjectConfig};
 use crate::harness::audit::WormAuditLog;
+use crate::harness::authn::ServicePrincipal;
 use crate::harness::knowledge::{csv_list, harness_node_id};
 use crate::harness::{CaseConvState, Harness};
 use crate::mcp::ToolService;
-use crate::oauth::VerifiedIdentity;
 use crate::vegapunk::{GrpcLimits, VegapunkClient};
 
-const API_KEY: &str = "reply-test-harness-key";
 const REPLY_BODY_LIMIT_BYTES: usize = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +36,7 @@ pub(crate) struct ReplyHarness {
     llm: LlmStub,
     state: ApiState,
     audit_log_path: PathBuf,
+    tokens: HashMap<String, String>,
     _dir: TempDir,
 }
 
@@ -43,14 +46,23 @@ impl ReplyHarness {
     }
 
     pub(crate) async fn start_with(fixture: Fixture, backend: LlmBackend) -> Self {
-        Self::start_projects(fixture, Vec::new(), backend).await
+        Self::start_projects(fixture, Vec::new(), backend, None).await
     }
 
     pub(crate) async fn start_with_other_projects(fixture: Fixture, others: Vec<Fixture>) -> Self {
-        Self::start_projects(fixture, others, LlmBackend::Stub).await
+        Self::start_projects(fixture, others, LlmBackend::Stub, None).await
     }
 
-    async fn start_projects(fixture: Fixture, others: Vec<Fixture>, backend: LlmBackend) -> Self {
+    pub(crate) async fn start_with_existing_keys(fixture: Fixture, keys: [&str; 2]) -> Self {
+        Self::start_projects(fixture, Vec::new(), LlmBackend::Stub, Some(keys)).await
+    }
+
+    async fn start_projects(
+        fixture: Fixture,
+        others: Vec<Fixture>,
+        backend: LlmBackend,
+        existing_keys: Option<[&str; 2]>,
+    ) -> Self {
         let store = GraphStore::default();
         fixture.seed(&store);
         for other in &others {
@@ -74,16 +86,22 @@ impl ReplyHarness {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
         )
         .expect("build the production harness against the test doubles");
+        let agents = AgentRegistry::new(client.clone());
+        let tokens = match existing_keys {
+            Some(keys) => bootstrap_existing_agents(&agents, keys).await,
+            None => register_agents(&agents, &fake.store, &others).await,
+        };
         let state = ApiState {
             config: Arc::new(config),
             harness: Arc::new(harness),
             tools: ToolService::new(client),
-            api_key: API_KEY.to_string(),
+            agents,
         };
         Self {
             fake,
             llm,
             state,
+            tokens,
             audit_log_path,
             _dir: dir,
         }
@@ -131,10 +149,30 @@ impl ReplyHarness {
         project_id: &str,
         body: serde_json::Value,
     ) -> (StatusCode, String) {
+        let token = format!("Bearer {}", self.token(project_id));
+        self.post_reply_with(project_id, &token, body).await
+    }
+
+    pub(crate) fn token(&self, project_id: &str) -> &str {
+        &self.tokens[project_id]
+    }
+
+    pub(crate) async fn reissue_token(&mut self, project_id: &str) -> String {
+        let token = issue_token(&self.state.agents, project_id).await;
+        self.tokens.insert(project_id.to_owned(), token.clone());
+        token
+    }
+
+    pub(crate) async fn post_reply_with(
+        &self,
+        project_id: &str,
+        authorization: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, String) {
         let request = Request::builder()
             .method("POST")
             .uri(format!("/{project_id}/api/reply"))
-            .header("authorization", format!("Bearer {API_KEY}"))
+            .header("authorization", authorization)
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .expect("build the reply request");
@@ -170,15 +208,11 @@ impl ReplyHarness {
     }
 
     pub(crate) async fn conv_state(&self, case_id: &str) -> CaseConvState {
-        let identity = VerifiedIdentity {
-            sub: "service:answer-api".to_string(),
-            email: "answer-api@cs-support.internal".to_string(),
-        };
         let ctx = self
             .state
             .harness
-            .begin(
-                &identity,
+            .begin_service(
+                ServicePrincipal::AnswerApi,
                 &self.state.config.projects[0].schema,
                 self.state.config.projects[0].manual_schema,
             )
@@ -262,6 +296,49 @@ fn harness_config(
     );
     assert_eq!(config.projects[0].project_id, PROJECT_ID);
     config
+}
+
+async fn bootstrap_existing_agents(
+    agents: &AgentRegistry,
+    [urtect, homesec]: [&str; 2],
+) -> HashMap<String, String> {
+    let key = |value| ExistingReplyKey::from_secret(value).expect("a well-formed existing key");
+    agents
+        .bootstrap_existing_agents(&key(urtect), &key(homesec))
+        .await
+        .expect("bootstrap the existing agents");
+    HashMap::from([
+        (PROJECT_ID.to_owned(), urtect.to_owned()),
+        ("homesec".to_owned(), homesec.to_owned()),
+    ])
+}
+
+async fn register_agents(
+    agents: &AgentRegistry,
+    store: &GraphStore,
+    others: &[Fixture],
+) -> HashMap<String, String> {
+    agents
+        .register_owner(OPERATOR_SUB, OwnerRole::Operator)
+        .await
+        .expect("register the operator");
+    agents
+        .import_legacy_agent(PROJECT_ID)
+        .await
+        .expect("import the legacy CS Support agent");
+    let mut tokens =
+        HashMap::from([(PROJECT_ID.to_owned(), issue_token(agents, PROJECT_ID).await)]);
+    for other in others {
+        let token = seed_agent(
+            store,
+            other.schema(),
+            other.schema(),
+            AgentKind::CsSupport,
+            None,
+        );
+        tokens.insert(other.schema().to_owned(), token);
+    }
+    tokens
 }
 
 fn add_other_projects(config: &mut AppConfig, others: &[Fixture]) {

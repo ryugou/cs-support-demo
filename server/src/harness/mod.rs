@@ -984,6 +984,20 @@ impl Harness {
         client: Arc<VegapunkClient>,
         config_dir: &Path,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            config
+                .projects
+                .iter()
+                .all(|p| p.schema != knowledge::ACTOR_SCHEMA),
+            "invalid project schema: reserved for the Google actor allowlist"
+        );
+        anyhow::ensure!(
+            config
+                .projects
+                .iter()
+                .all(|p| p.schema != crate::agent::AGENT_SCHEMA),
+            "invalid project schema: reserved for the agent registry"
+        );
         let resolve_path = |p: &str| {
             let path = Path::new(p);
             if path.is_absolute() {
@@ -1590,7 +1604,7 @@ impl Harness {
         manual_section_keys: &[String],
     ) -> Result<signal::SignalSet> {
         // authoritative の担い手のみ（supervisor / admin）
-        if !matches!(ctx.actor.role, authn::Role::Supervisor | authn::Role::Admin) {
+        if !ctx.actor.role.can_register_known_resolution() {
             anyhow::bail!(
                 "permission_denied: add_known_resolution requires supervisor or admin role"
             );
@@ -1693,24 +1707,37 @@ impl Harness {
         Ok(())
     }
 
-    /// S1-1 パイプライン前半: [認証] → [(A) 権限]。全 tool がここを通る。
-    /// `identity` は Google OAuth ミドルウェアが検証済みの Google identity
-    /// （`oauth::VerifiedIdentity`。安定した `sub` + 認証時点の email）。
+    /// Starts a request for an authorized actor in the requested project.
+    ///
+    /// # Errors
+    /// Returns an error when the actor has no grant for the project.
     pub fn begin(
         &self,
-        identity: &crate::oauth::VerifiedIdentity,
+        actor: &authn::Actor,
         project_schema: &str,
         project_manual_schema: crate::config::ManualSchemaKind,
     ) -> Result<RequestContext> {
-        let actor = self.authenticator.lookup_by_identity(identity)?;
-        let access = scope::resolve_scope(&actor, project_schema)?;
+        let access = scope::resolve_scope(actor, project_schema)?;
         Ok(RequestContext {
             schema: access.enforced_schema().to_string(),
-            actor,
+            actor: actor.clone(),
             scope: access,
             request_id: uuid::Uuid::new_v4().to_string(),
             manual_schema: project_manual_schema,
         })
+    }
+
+    pub(crate) fn begin_service(
+        &self,
+        principal: authn::ServicePrincipal,
+        schema: &str,
+        manual_schema: crate::config::ManualSchemaKind,
+    ) -> Result<RequestContext> {
+        self.begin(
+            &self.authenticator.service_actor(principal),
+            schema,
+            manual_schema,
+        )
     }
 
     /// design doc `2026-10-07-partial-answer-with-handoff-design.md` §10.2: 取り次ぐ項目の signal
@@ -3136,9 +3163,11 @@ mod tests {
         }
     }
 
-    fn test_identity() -> crate::oauth::VerifiedIdentity {
-        crate::oauth::VerifiedIdentity {
-            sub: "101572111487015263315".to_string(),
+    fn test_actor() -> authn::Actor {
+        authn::Actor {
+            sub: "google-sub:101572111487015263315".to_string(),
+            role: authn::Role::Supervisor,
+            allowed_schemas: vec!["sivira-cs-demo".to_owned()],
             email: "op@sivira.co".to_string(),
         }
     }
@@ -4111,7 +4140,7 @@ mod tests {
         let harness = harness_for_test();
         let ctx = harness
             .begin(
-                &test_identity(),
+                &test_actor(),
                 "sivira-cs-demo",
                 crate::config::ManualSchemaKind::LegacySection,
             )
@@ -4137,7 +4166,7 @@ mod tests {
         };
         let ctx = harness
             .begin(
-                &test_identity(),
+                &test_actor(),
                 "sivira-cs-demo",
                 crate::config::ManualSchemaKind::LegacySection,
             )
@@ -4344,7 +4373,7 @@ mod tests {
         let harness = harness_for_test();
         assert!(harness
             .begin(
-                &test_identity(),
+                &test_actor(),
                 "other-tenant",
                 crate::config::ManualSchemaKind::LegacySection,
             )
@@ -6648,7 +6677,7 @@ mod tests {
         assert!(harness.knowledge.is_none());
         let ctx = harness
             .begin(
-                &test_identity(),
+                &test_actor(),
                 "sivira-cs-demo",
                 crate::config::ManualSchemaKind::LegacySection,
             )

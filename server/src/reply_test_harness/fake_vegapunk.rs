@@ -27,13 +27,21 @@ struct EdgeKey {
     edge_type: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteFailure {
+    BeforeCommit,
+    AfterCommit,
+}
+
 #[derive(Default)]
 struct GraphState {
     nodes: BTreeMap<String, NodeRecord>,
     edges: BTreeSet<EdgeKey>,
     unavailable_node_types: BTreeSet<String>,
     unavailable_after_server_write: BTreeSet<String>,
+    write_failures: BTreeMap<String, WriteFailure>,
     queried_node_types: Vec<String>,
+    schemas: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default)]
@@ -64,6 +72,10 @@ impl GraphStore {
         );
     }
 
+    pub(crate) fn remove_node(&self, node_id: &str) -> Option<NodeRecord> {
+        self.lock().nodes.remove(node_id)
+    }
+
     pub(crate) fn upsert_edge(&self, from_id: &str, to_id: &str, edge_type: &str) {
         self.lock().edges.insert(EdgeKey {
             from_id: from_id.to_string(),
@@ -92,10 +104,37 @@ impl GraphStore {
             .insert(node_type.to_string());
     }
 
+    pub(crate) fn fail_write(&self, node_type: &str, failure: WriteFailure) {
+        self.lock()
+            .write_failures
+            .insert(node_type.to_owned(), failure);
+    }
+
+    pub(crate) fn clear_write_failures(&self) {
+        self.lock().write_failures.clear();
+    }
+
+    fn write_failure(&self, nodes: &[pb::Node]) -> Option<WriteFailure> {
+        let state = self.lock();
+        nodes
+            .iter()
+            .find_map(|node| state.write_failures.get(&node.r#type).copied())
+    }
+
     pub(crate) fn make_queries_unavailable_after_the_server_writes(&self, node_type: &str) {
         self.lock()
             .unavailable_after_server_write
             .insert(node_type.to_string());
+    }
+
+    pub(crate) fn schema_yaml(&self, name: &str) -> Option<String> {
+        self.lock().schemas.get(name).cloned()
+    }
+
+    pub(crate) fn put_schema(&self, name: &str, schema_yaml: &str) {
+        self.lock()
+            .schemas
+            .insert(name.to_owned(), schema_yaml.to_owned());
     }
 
     pub(crate) fn queried_node_types(&self) -> Vec<String> {
@@ -304,7 +343,15 @@ engine_impl! {
         &self,
         request: Request<pb::UpsertNodesRequest>,
     ) -> Result<Response<pb::UpsertNodesResponse>, Status> {
-        let upserted_count = self.put_nodes(request.into_inner().nodes);
+        let nodes = request.into_inner().nodes;
+        let failure = self.store.write_failure(&nodes);
+        if failure == Some(WriteFailure::BeforeCommit) {
+            return Err(Status::unavailable("write rejected"));
+        }
+        let upserted_count = self.put_nodes(nodes);
+        if failure == Some(WriteFailure::AfterCommit) {
+            return Err(Status::unavailable("write acknowledgement lost"));
+        }
         Ok(Response::new(pb::UpsertNodesResponse { upserted_count }))
     }
 
@@ -354,6 +401,53 @@ engine_impl! {
         Ok(Response::new(self.store.snapshot(request.get_ref())))
     }
 
+    async fn get_schema(
+        &self,
+        request: Request<pb::GetSchemaRequest>,
+    ) -> Result<Response<pb::GetSchemaResponse>, Status> {
+        let name = request.into_inner().name;
+        let schema_yaml = self
+            .store
+            .schema_yaml(&name)
+            .ok_or_else(|| Status::not_found("schema not found"))?;
+        Ok(Response::new(pb::GetSchemaResponse {
+            name,
+            schema_yaml,
+            ..Default::default()
+        }))
+    }
+
+    async fn create_schema(
+        &self,
+        request: Request<pb::CreateSchemaRequest>,
+    ) -> Result<Response<pb::CreateSchemaResponse>, Status> {
+        let req = request.into_inner();
+        let Some(pb::create_schema_request::Source::SchemaYaml(schema_yaml)) = req.source else {
+            return Err(Status::invalid_argument("fake vegapunk accepts only schema_yaml"));
+        };
+        if self.store.schema_yaml(&req.name).is_some() {
+            return Err(Status::already_exists("schema exists"));
+        }
+        self.store.put_schema(&req.name, &schema_yaml);
+        Ok(Response::new(pb::CreateSchemaResponse { name: req.name }))
+    }
+
+    async fn update_schema(
+        &self,
+        request: Request<pb::UpdateSchemaRequest>,
+    ) -> Result<Response<pb::UpdateSchemaResponse>, Status> {
+        let req = request.into_inner();
+        if self.store.schema_yaml(&req.name).is_none() {
+            return Err(Status::not_found("schema not found"));
+        }
+        self.store.put_schema(&req.name, &req.schema_yaml);
+        Ok(Response::new(pb::UpdateSchemaResponse {
+            name: req.name,
+            is_additive: true,
+            ..Default::default()
+        }))
+    }
+
     async fn search(
         &self,
         _request: Request<pb::SearchRequest>,
@@ -381,10 +475,7 @@ engine_impl! {
         delete_schema: DeleteSchemaRequest => DeleteSchemaResponse,
         reingest: ReingestRequest => ReingestResponse,
         improve_prompts: ImprovePromptsRequest => ImprovePromptsResponse,
-        create_schema: CreateSchemaRequest => CreateSchemaResponse,
-        get_schema: GetSchemaRequest => GetSchemaResponse,
         list_schemas: ListSchemasRequest => ListSchemasResponse,
-        update_schema: UpdateSchemaRequest => UpdateSchemaResponse,
         list_schema_templates: ListSchemaTemplatesRequest => ListSchemaTemplatesResponse,
         get_schema_migration_status: GetSchemaMigrationStatusRequest => GetSchemaMigrationStatusResponse,
         purge_raw_messages: PurgeRawMessagesRequest => PurgeRawMessagesResponse,

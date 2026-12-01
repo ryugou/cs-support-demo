@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use cs_support_mcp::{
     advisor::materials::is_well_formed_https_url,
+    agent::{AgentKind, AgentRegistry},
     config::AppConfig,
     harness::knowledge::harness_node_id,
     manual::schema_ids::with_schema_name,
@@ -22,14 +23,19 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{collections::BTreeMap, env, fs, path::Path, path::PathBuf};
 
+const LEGACY_PROJECT_ID: &str = "homesec";
+const LEGACY_MATERIALS_FILE: &str = "data/homesec/materials.json";
+
 #[derive(Debug, Parser)]
 struct Args {
     /// homesec advisor の AppConfig（`--validate-only` 指定時は読まない）。
     #[arg(long, default_value = "config.homesec.toml")]
     config: PathBuf,
     /// advisor_material の入力ファイル（JSON 配列、`MaterialEntry` の形）。
-    #[arg(long, default_value = "data/homesec/materials.json")]
-    materials_file: PathBuf,
+    #[arg(long)]
+    materials_file: Option<PathBuf>,
+    #[arg(long, default_value = LEGACY_PROJECT_ID)]
+    project_id: String,
     /// vegapunk へは一切接続せず、パース + バリデーションのみ行って exit する。
     #[arg(long)]
     validate_only: bool,
@@ -322,14 +328,19 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
 
-    let entries = load_and_validate_materials(&args.materials_file)?;
+    let materials_file = match (&args.materials_file, args.project_id.as_str()) {
+        (Some(path), _) => path.as_path(),
+        (None, LEGACY_PROJECT_ID) => Path::new(LEGACY_MATERIALS_FILE),
+        (None, _) => bail!("invalid materials file: required for a new advisor"),
+    };
+    let entries = load_and_validate_materials(materials_file)?;
     let by_kind = kind_summary(&entries);
 
     if args.validate_only {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "materials_file": args.materials_file.display().to_string(),
+                "materials_file": materials_file.display().to_string(),
                 "status": "ok",
                 "total": entries.len(),
                 "by_kind": by_kind,
@@ -343,13 +354,8 @@ async fn main() -> Result<()> {
     let project = app_config
         .projects
         .iter()
-        .find(|p| p.project_id == "homesec")
-        .with_context(|| {
-            format!(
-                "config {} has no project with project_id \"homesec\"",
-                args.config.display()
-            )
-        })?;
+        .find(|p| p.project_id == args.project_id)
+        .context("invalid project id: no matching project in the configuration")?;
     let schema = project.schema.clone();
 
     let token = read_token(&args)?;
@@ -361,6 +367,21 @@ async fn main() -> Result<()> {
         &schema,
     )?;
     let client = VegapunkClient::connect(&app_config.vegapunk_endpoint, &token).await?;
+    if args.project_id != LEGACY_PROJECT_ID {
+        let agent = AgentRegistry::new(client.clone())
+            .load_agent(&args.project_id)
+            .await?
+            .context("invalid project id: no registered advisor")?;
+        anyhow::ensure!(
+            agent.kind == AgentKind::Advisor && agent.schema == schema,
+            "invalid project: the configured schema does not match the registered advisor"
+        );
+    } else {
+        anyhow::ensure!(
+            schema == LEGACY_PROJECT_ID,
+            "invalid project: unexpected legacy advisor schema"
+        );
+    }
     client.create_or_update_schema(&schema, schema_yaml).await?;
     tracing::info!(schema = %schema, "schema updated (additive)");
 
@@ -371,7 +392,7 @@ async fn main() -> Result<()> {
         "{}",
         serde_json::to_string_pretty(&json!({
             "schema": schema,
-            "materials_file": args.materials_file.display().to_string(),
+            "materials_file": materials_file.display().to_string(),
             "total": entries.len(),
             "by_kind": by_kind,
             "upserted_nodes": node_count,
