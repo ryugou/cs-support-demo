@@ -1,3 +1,5 @@
+mod catalog;
+
 use crate::harness::signal::SignalSet;
 use crate::manual::schema_ids::{manual_node_id, KIND_DOC, KIND_PRODUCT, KIND_SECTION};
 
@@ -818,8 +820,18 @@ impl ManualStore {
                 HashSet::new()
             },
         };
-        let corpus_scores = score_against_corpus_ranked(question, &bodies, &scoring);
+        let mut corpus_scores = score_against_corpus_ranked(question, &bodies, &scoring);
         let query_norm = normalize_key(question);
+        if self.scoring_v2_enabled {
+            catalog::include_named_product_scores(
+                question,
+                &query_norm,
+                &manual_sections,
+                &bodies,
+                snapshot,
+                &mut corpus_scores,
+            );
+        }
         let attr = |n: &crate::proto::graphrag::GraphNode, key: &str| -> String {
             n.attributes.get(key).cloned().unwrap_or_default()
         };

@@ -73,7 +73,7 @@ cargo run --locked --bin manage_agents -- issue-token --project-id urtect --outp
 
 ## 5. 新規エージェントの作成
 
-運用者はエージェントごとに業務用の vegapunk サービストークンと Secret を新しく用意します。既存の `vegapunk-bearer-token` を共用する例外は `urtect` と `homesec` の二件だけです。
+運用者はエージェントごとに業務用の vegapunk サービストークンと Secret を新しく用意します。既存の `urtect` と `homesec` の二件は、この二つのスキーマに限定した `legacy-cs-vegapunk-business` を共用します。
 
 1. エージェントを作成します。`project_id` はサーバが UUID v4 で発行します。指定する方法はありません。同じ所有ユーザ・表示名・種別・連携先で再実行すると、作成済みのエージェントを返します。同じ所有ユーザで同じ表示名の別種別のエージェントは作成できません。物理スキーマ名は発行した ID から `agent-<project_id>` として決まります。advisor の場合は、同じ所有者の CS Support エージェントを `--support-project-id` に指定します。
 
@@ -127,4 +127,4 @@ GitHub Actions のリポジトリ変数 `REPLY_AGENTS` に、応答 API を提�
 
 応答サービスの ingress は internal です。呼び出し元のバックエンドに対象サービスの `roles/run.invoker` を与え、サービス URL を audience とする ID トークンを `X-Serverless-Authorization`、その窓口の応答トークンを `Authorization` に、それぞれ Bearer 形式で渡します。
 
-公開資料の取り込みでは、先に対象スキーマへ製品を登録します。次に、全言語の公開資料を一つの UTF-8 JSONL にまとめ、専用の業務用トークンで `ingest_site_pages --project-id "$PROJECT_ID" --pages-file "$PAGES_FILE"` を実行します。各行に `url`、`title`、`language`、`fetched_at`、`sections`（各項目は `heading` と `text`）を入れます。製品ページには登録済みの `product_models` も指定します。結果の `complete` と読み戻した文書・節の件数を確認し、再度 `--dry-run` を付けて未処理の節が0件であることを確認します。
+公開資料の取り込みでは、先に対象スキーマへ製品を登録します。次に、全言語の公開資料を一つの UTF-8 JSONL にまとめ、専用の業務用トークンで `ingest_site_pages --project-id "$PROJECT_ID" --pages-file "$PAGES_FILE"` を実行します。各行に `url`、`title`、`language`、`fetched_at`、`sections`（各項目は `heading` と `text`）を入れます。単一製品のページではページの `product_models` を指定します。複数製品を載せる一覧では、各商品の記載を別々の節にし、各節の `product_models` にその商品の登録済みの型番を指定します。ページに指定した型番は全節に、節に指定した型番はその節だけに紐づきます。結果の `complete` と読み戻した文書・節の件数を確認し、再度 `--dry-run` を付けて未処理の節が0件であることを確認します。

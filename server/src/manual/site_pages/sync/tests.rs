@@ -19,6 +19,7 @@ fn pages(count: usize, sections_per_page: usize) -> Vec<SitePage> {
                 .map(|j| PageSection {
                     heading: format!("h{j}"),
                     text: format!("text {i}-{j}"),
+                    product_models: vec![],
                 })
                 .collect(),
             product_models: Vec::new(),

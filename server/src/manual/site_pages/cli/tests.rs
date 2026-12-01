@@ -7,6 +7,51 @@ const PROJECT_ID: &str = "7c1e9a52-3d4b-4f6a-8e2c-5b9d0a1f3e47";
 const SCHEMA: &str = "agent-7c1e9a52-3d4b-4f6a-8e2c-5b9d0a1f3e47";
 const TOKEN: &str = "site-pages-test-token";
 
+#[tokio::test]
+async fn catalog_entries_describe_only_their_own_products() {
+    let env = Env::start().await;
+    let mut listing = serde_json::json!({
+        "url": "https://example.com/catalog",
+        "title": "Products",
+        "language": "en",
+        "fetched_at": T0,
+        "sections": [
+            {"heading": "Small", "text": "Small costs 100.", "product_models": ["ADC-V724"]},
+            {"heading": "Large", "text": "Large costs 200.", "product_models": ["MISSING"]},
+            {"heading": "Contact", "text": "Contact customer service."}
+        ]
+    });
+    let error = run(&env.args(&[listing.to_string()], &[]))
+        .await
+        .expect_err("unregistered section product");
+    assert!(error.to_string().contains("MISSING"));
+    assert!(section_ids(env.store()).is_empty());
+    listing["sections"][1]["product_models"] = serde_json::json!(["ADC-V723"]);
+    let report = run(&env.args(&[listing.to_string()], &[]))
+        .await
+        .expect("import");
+    assert_eq!(report.verified_sections, 3);
+    let client = env.client().await;
+    for id in section_ids(env.store()) {
+        let section = env.store().node(&id).expect("section");
+        let model = match section.attr("title") {
+            Some("Small") => Some("ADC-V724"),
+            Some("Large") => Some("ADC-V723"),
+            Some("Contact") => None,
+            other => panic!("unexpected section {other:?}"),
+        };
+        let expected: Vec<_> = model
+            .into_iter()
+            .map(|m| manual_node_id(SCHEMA, KIND_PRODUCT, m))
+            .collect();
+        let actual = client
+            .traverse_neighbor_ids(SCHEMA, KIND_PRODUCT, "DESCRIBES", "outgoing", &id, 100)
+            .await
+            .expect("section products");
+        assert_eq!(actual, expected);
+    }
+}
+
 struct Env {
     fake: FakeVegapunk,
     dir: TempDir,

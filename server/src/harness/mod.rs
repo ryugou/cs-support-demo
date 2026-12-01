@@ -2585,9 +2585,9 @@ impl Harness {
         };
         let brief =
             reply::build_reply_brief_with_resolution(decision, hits, kr_answer, partial_answer_ok);
-        let system =
-            reply::build_reply_system_prompt(&brief, is_continuation, allowlist, handoff_items);
-        let user = reply::build_reply_user_message(question, &brief, history, handoff_items);
+        let system = reply::build_reply_system_prompt(&brief, is_continuation, handoff_items);
+        let user =
+            reply::build_reply_user_message(question, &brief, history, handoff_items, allowlist);
         let draft = match drafter
             .draft_reply(
                 &system,

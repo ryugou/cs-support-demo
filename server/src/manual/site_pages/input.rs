@@ -28,6 +28,9 @@ pub struct PageSection {
     pub heading: String,
     /// Section text; never blank.
     pub text: String,
+    /// Products described by this section in addition to any listed for the whole page.
+    #[serde(default)]
+    pub product_models: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +104,9 @@ fn parse_line(line: &str) -> Result<SitePage> {
         bail!("sections[{index}].text is blank");
     }
     validate_models(&raw.product_models)?;
+    for section in &raw.sections {
+        validate_models(&section.product_models)?;
+    }
     Ok(SitePage {
         url,
         title: raw.title,

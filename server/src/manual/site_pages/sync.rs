@@ -172,8 +172,8 @@ pub async fn import_site_pages(
 ) -> Result<ImportReport> {
     let schema = options.schema.as_str();
     ensure_schema(client, schema).await?;
-    ensure_products(client, schema, pages).await?;
     let plan = plan_pages(schema, pages)?;
+    ensure_products(client, schema, &plan).await?;
     let db = load_state(client, schema, options.retry).await?;
     let mut report = ImportReport {
         schema: schema.to_owned(),

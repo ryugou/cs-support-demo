@@ -3,9 +3,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use anyhow::{bail, Context, Result};
 
 use super::{with_retry, DbState, ExistingSection, RetryPolicy};
-use crate::manual::schema_ids::{manual_node_id, KIND_DOC, KIND_PRODUCT, KIND_SECTION};
-use crate::manual::site_pages::input::SitePage;
-use crate::manual::site_pages::plan::DOC_KEY_PREFIX;
+use crate::manual::schema_ids::{KIND_DOC, KIND_PRODUCT, KIND_SECTION};
+use crate::manual::site_pages::plan::{PlannedPage, DOC_KEY_PREFIX};
 use crate::vegapunk::VegapunkClient;
 
 const NODE_PAGE_SIZE: i32 = 200;
@@ -36,11 +35,12 @@ pub(super) async fn ensure_schema(client: &VegapunkClient, schema: &str) -> Resu
 pub(super) async fn ensure_products(
     client: &VegapunkClient,
     schema: &str,
-    pages: &[SitePage],
+    pages: &[PlannedPage],
 ) -> Result<()> {
     let wanted: BTreeSet<&str> = pages
         .iter()
-        .flat_map(|page| page.product_models.iter().map(String::as_str))
+        .flat_map(|page| &page.sections)
+        .flat_map(|section| section.product_ids.iter().map(String::as_str))
         .collect();
     if wanted.is_empty() {
         return Ok(());
@@ -53,7 +53,7 @@ pub(super) async fn ensure_products(
         .collect();
     let missing: Vec<&str> = wanted
         .into_iter()
-        .filter(|model| !existing.contains(&manual_node_id(schema, KIND_PRODUCT, model)))
+        .filter(|id| !existing.contains(*id))
         .collect();
     if !missing.is_empty() {
         bail!(

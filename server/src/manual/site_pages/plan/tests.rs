@@ -13,10 +13,12 @@ fn page() -> SitePage {
             PageSection {
                 heading: String::new(),
                 text: "はじめに。".into(),
+                product_models: vec![],
             },
             PageSection {
                 heading: "手順".into(),
                 text: "操作してください。".repeat(200),
+                product_models: vec![],
             },
         ],
         product_models: vec!["ADC-V724".into()],
@@ -111,6 +113,25 @@ fn hash_ignores_fetched_at_but_tracks_content_and_products() {
         hash(&base),
         hash(&plan_pages(SCHEMA, &[page()]).expect("plan"))
     );
+}
+
+#[test]
+fn section_models_add_to_the_page_models_without_duplicate_edges() {
+    let mut input = page();
+    input.sections[0].product_models = vec!["ADC-V724".into(), "ADC-V723".into()];
+    let plan = plan_pages(SCHEMA, &[input]).expect("plan");
+    let sections = &plan[0].sections;
+    let edge_targets = |s: &PlannedSection| {
+        s.edges
+            .iter()
+            .filter(|e| e.edge_type == "DESCRIBES")
+            .map(|e| e.to_id.clone())
+            .collect::<Vec<_>>()
+    };
+    let common = manual_node_id(SCHEMA, KIND_PRODUCT, "ADC-V724");
+    let additional = manual_node_id(SCHEMA, KIND_PRODUCT, "ADC-V723");
+    assert_eq!(edge_targets(&sections[0]), vec![additional, common.clone()]);
+    assert_eq!(edge_targets(&sections[1]), vec![common]);
 }
 
 #[test]
