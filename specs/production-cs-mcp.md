@@ -121,6 +121,8 @@ CS Support と Homesec Advisor は vegapunk API 経由で業務データを読�
 
 marty の商品識別子はストアの商品 URL に使われている文字列です。販売名と異なることがあるので、回答や聞き返しには製品マスタの識別子と販売名を対にして渡します。公式サイトから取り込んだ商品欄では、質問中の販売名が見出しとリンク先製品の登録名に一致し、その名前が一意で、尋ねられた項目がすべて本文にある場合に、その名前を含めた一致度も評価します。回答可否には通常の閾値を使います。
 
+顧客への聞き返しでは、その会話で確認できる商品や利用状況を尋ねます。下書きに連絡先の収集・部署への連絡指示・折り返しの約束が含まれる場合は、会話内で経緯を尋ねます。実際に担当者へ取り次ぐ際は、受付処理が発行した番号を案内します。
+
 - 新規エージェントの config は `project_id` を書かず、`[[projects]] project_id_env` に、サーバが発行した `project_id` を入れる環境変数名を書きます。起動時にその値が UUID v4 であることを確認し、主スキーマを `agent-<project_id>` とします。値が無い場合、UUID v4 でない場合、`project_id_env` と `project_id`・`schema` を併記した場合は起動しません。
 - 取扱外の製品への定型応答は、その窓口の取扱製品の一覧で終わります。`out_of_scope_referral_text` を宣言した窓口だけ、その一文を末尾に付けます。URTECT と Homesec Advisor の製品サポートは、従来の Alarm.com の案内を宣言しています。
 - 顧客が担当者との対話を明示的に希望した場合（signal `human_handoff_request`）は、全窓口共通の第1層の取次（`common-explicit-handoff`、mandatory、route は `default_escalation_route`）で取り次ぎます。この取次は、窓口の語彙にこの signal があり、窓口のルールがこの signal だけで成立する mandatory の取次を宣言していない場合に加わります。URTECT は自身の `human-handoff` を宣言しているため、従来のルール・取次先・文面のままです。
