@@ -155,3 +155,24 @@ async fn a_product_whose_model_is_a_readable_handle_is_answered_by_its_registere
     assert_names_products_by_their_registered_name(draft[0]);
     assert!(draft[0].user.contains(POUCH_PRICE), "{}", draft[0].user);
 }
+
+#[tokio::test]
+async fn an_unpublished_warranty_stays_in_the_current_case_until_a_handoff_is_accepted() {
+    let (h, window) = start_with_pages(with_handle_page).await;
+    h.llm().respond_text(
+        LlmKind::Clarify,
+        "営業担当者または法務部門へ直接お問い合わせいただくことをお勧めします。",
+    );
+    let turn = WindowConversation::new(&h, &window)
+        .say(&format!(
+            "{POUCH_NAME}を加工した場合の保証期間と破損時の補償条件を教えてください。"
+        ))
+        .await;
+    assert_eq!(turn.reply_kind.as_deref(), Some("clarify"), "{turn:?}");
+    let draft = turn.requests_of(LlmKind::Clarify);
+    assert_eq!(draft.len(), 1);
+    assert!(draft[0].system.contains("顧客が答えられる事実"));
+    assert!(turn.reply_text.contains("この会話"), "{}", turn.reply_text);
+    assert!(!turn.reply_text.contains("法務部門"));
+    assert!(!turn.reply_text.contains("受付番号"));
+}

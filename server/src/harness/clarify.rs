@@ -6,6 +6,8 @@
 //! 頼らないため。design doc §3）。回答・手順・仕様の内容を書くことを system prompt で禁止し、
 //! 生成結果は `harness::reply` と同じく必ず `egress_gate` を通す。
 
+mod contact;
+
 use crate::harness::egress::{EmitChannel, EmitContext, NgDictionary};
 use crate::harness::product_gate::ProductAllowlist;
 use crate::harness::prompt_input::{
@@ -62,6 +64,7 @@ const NO_GUESSED_ANSWER_RULE: &str =
     "- 原因や対処を推測して書かない。回答・手順・仕様・解決方法の内容は、いかなる場合も一切書かない。\n";
 
 fn push_hearing_closing_rules(system: &mut String, is_continuation: bool) {
+    system.push_str(contact::HEARING_SCOPE);
     system.push_str(&format!(
         "- {CLOSER_BAN_PHRASE}は書かない（質問した直後に会話を閉じない）。\n"
     ));
@@ -214,7 +217,7 @@ async fn draft_gated_or_fallback(
     let ctx = EmitContext {
         channel: EmitChannel::Operator,
     };
-    apply_draft_gate_or_fallback(
+    let text = apply_draft_gate_or_fallback(
         draft,
         &ctx,
         ng,
@@ -222,7 +225,8 @@ async fn draft_gated_or_fallback(
         "FALLBACK_CLARIFY_TEXT",
         label,
         material,
-    )
+    );
+    contact::keep_hearing_in_chat(text)
 }
 
 /// 聞き返し文を 1 案生成する。生成失敗（LLM 呼び出しエラー）・生成上限による途中切断・
