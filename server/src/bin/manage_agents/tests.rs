@@ -70,3 +70,39 @@ fn bootstrap_existing_agents_reads_the_keys_only_from_the_environment() {
         assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }
+
+#[test]
+fn register_customer_takes_an_id_and_a_name_and_never_a_google_subject() {
+    let base = [
+        "register-customer",
+        "--user-id",
+        "2",
+        "--display-name",
+        "golf hub",
+    ];
+    assert!(parse(&base).is_ok());
+    for flag in ["--google-sub", "--role"] {
+        let with_flag: Vec<&str> = base.iter().copied().chain([flag, "1"]).collect();
+        let err = parse(&with_flag).expect_err("a customer is registered without a login");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+    for missing in [
+        &base[..3],
+        &["register-customer", "--display-name", "golf hub"][..],
+    ] {
+        let err = parse(missing).expect_err("both the id and the name are required");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+}
+
+#[test]
+fn bind_google_login_requires_the_user_id_and_the_subject() {
+    assert!(parse(&["bind-google-login", "--user-id", "2", "--google-sub", "1"]).is_ok());
+    for args in [
+        &["bind-google-login", "--user-id", "2"][..],
+        &["bind-google-login", "--google-sub", "1"][..],
+    ] {
+        let err = parse(args).expect_err("both arguments are required");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+}

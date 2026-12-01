@@ -1069,6 +1069,18 @@ impl Harness {
         // 鍵が解決できない場合は起動時 fail closed する（`anthropic_client` と同じ規律）。
         let jev_client = crate::jev::JevClient::from_config(&config.jev, config_dir)
             .context("configure jev client")?;
+        let out_of_scope_referral = match &config.harness.out_of_scope_referral_text {
+            Some(text) => {
+                let trimmed = text.trim();
+                anyhow::ensure!(
+                    !trimmed.is_empty(),
+                    "harness.out_of_scope_referral_text is blank; remove the key to append no \
+                     referral, or write the sentence for this window"
+                );
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
         Ok(Self {
             authenticator: authn::Authenticator::new(
                 config.projects.iter().map(|p| p.schema.clone()).collect(),
@@ -1096,7 +1108,10 @@ impl Harness {
             vector_route_enabled: config.harness.vector_route_enabled,
             reply_drafter,
             reply_draft_max_tokens: config.harness.customer_reply_draft_max_tokens,
-            product_gate: Some(product_gate::ProductGate::new(client)),
+            product_gate: Some(
+                product_gate::ProductGate::new(client)
+                    .with_out_of_scope_referral(out_of_scope_referral),
+            ),
             jev_client,
             kr_applicability,
             excluded_known_resolution_ids: config.harness.excluded_known_resolution_ids.clone(),
@@ -1910,6 +1925,13 @@ impl Harness {
         // ルールの signal が語彙外だと「決してマッチしないルール」＝サイレントな
         // fail open になるため、判定前に語彙と突合して fail closed にする。
         self.validate_rule_vocabulary(&rules, &domains)?;
+        // 明示の有人希望は全窓口共通の意図として取り次ぐ（窓口のルールが同じ取次を宣言して
+        // いればそれを使う。`rules::with_common_explicit_handoff`）。
+        let rules = rules::with_common_explicit_handoff(
+            rules,
+            |name| self.lexicon.contains_signal(name),
+            &self.default_route,
+        );
         // 判定入力（support_case / Signal / HAS_SIGNAL）に使う live corpus と、マニュアル検索に
         // 使う corpus を manual_schema で分けて取得する。graph_snapshot(5000) の全件依存・
         // truncate 停止を ManualV1 で撤去する（数万ノード規模でも読み取りを止めない）。
@@ -3540,8 +3562,7 @@ mod tests {
             &conv,
             draft.clone(),
             case_id,
-            hours_label,
-            false,
+            &escalation_reply::SupportHours::registered(hours_label, false),
         );
 
         assert_eq!(

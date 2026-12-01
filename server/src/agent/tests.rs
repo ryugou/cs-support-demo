@@ -96,6 +96,48 @@ async fn concurrent_agents_with_the_same_name_get_separate_schemas() {
 }
 
 #[tokio::test]
+async fn create_agent_returns_the_owners_agent_of_the_same_name_instead_of_a_second_one() {
+    let s = setup().await;
+    let (customer, _) = s.registry.register_customer("2", "golf hub").await.unwrap();
+    let marty = s
+        .registry
+        .create_agent(new_agent(&customer, AgentKind::CsSupport, "marty", None))
+        .await
+        .expect("create marty");
+    assert_eq!(marty.owner_user_id, "2");
+    assert_eq!(marty.schema, format!("agent-{}", marty.project_id));
+    for name in ["marty", " marty "] {
+        let again = s
+            .registry
+            .create_agent(new_agent(&customer, AgentKind::CsSupport, name, None))
+            .await
+            .expect("repeat the creation");
+        assert_eq!(again, marty);
+    }
+    let text = error_text(
+        s.registry
+            .create_agent(new_agent(
+                &customer,
+                AgentKind::Advisor,
+                "marty",
+                Some(&marty.project_id),
+            ))
+            .await,
+    );
+    assert!(text.contains("already used"), "{text}");
+    let operators = s
+        .registry
+        .create_agent(new_agent(&s.operator, AgentKind::CsSupport, "marty", None))
+        .await
+        .expect("another owner may use the same name");
+    assert_ne!(operators.project_id, marty.project_id);
+    assert_eq!(
+        s.fake.store.nodes_of_type(AGENT_SCHEMA, AGENT_TYPE).len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn create_agent_requires_a_registered_owner_and_a_well_formed_link() {
     let s = setup_with_legacy().await;
     let customer = s
@@ -401,6 +443,7 @@ fn the_schema_file_declares_every_attribute_the_registry_writes() {
         user_id: "u".into(),
         google_actor_id: Some("g".into()),
         role: OwnerRole::Operator,
+        display_name: Some("n".into()),
     };
     for node in [agent.to_node(), owner.to_node()] {
         let declared = &yaml["nodes"][node.node_type.as_str()]["attributes"];

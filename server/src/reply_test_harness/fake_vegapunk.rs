@@ -33,6 +33,12 @@ pub(crate) enum WriteFailure {
     AfterCommit,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VectorRecord {
+    pub text: String,
+    pub source_type: String,
+}
+
 #[derive(Default)]
 struct GraphState {
     nodes: BTreeMap<String, NodeRecord>,
@@ -41,7 +47,11 @@ struct GraphState {
     unavailable_after_server_write: BTreeSet<String>,
     write_failures: BTreeMap<String, WriteFailure>,
     queried_node_types: Vec<String>,
+    query_credentials: Vec<(String, String)>,
     schemas: BTreeMap<String, String>,
+    vectors: BTreeMap<String, VectorRecord>,
+    embed_calls: usize,
+    embed_budget: Option<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -139,6 +149,85 @@ impl GraphStore {
 
     pub(crate) fn queried_node_types(&self) -> Vec<String> {
         self.lock().queried_node_types.clone()
+    }
+
+    /// Returns the schema and the `authorization` metadata of every node query, in order.
+    pub(crate) fn query_credentials(&self) -> Vec<(String, String)> {
+        self.lock().query_credentials.clone()
+    }
+
+    pub(crate) fn vector(&self, node_id: &str) -> Option<VectorRecord> {
+        self.lock().vectors.get(node_id).cloned()
+    }
+
+    pub(crate) fn remove_vector(&self, node_id: &str) -> Option<VectorRecord> {
+        self.lock().vectors.remove(node_id)
+    }
+
+    pub(crate) fn embed_calls(&self) -> usize {
+        self.lock().embed_calls
+    }
+
+    pub(crate) fn fail_embeds_after(&self, successful_calls: Option<usize>) {
+        self.lock().embed_budget = successful_calls;
+    }
+
+    fn embed(&self, text: &str) -> Option<pb::EmbedResponse> {
+        let mut state = self.lock();
+        if let Some(budget) = state.embed_budget.as_mut() {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+        }
+        state.embed_calls += 1;
+        let vector = vec![text.chars().count() as f32, 1.0];
+        Some(pb::EmbedResponse {
+            dimension: vector.len() as i32,
+            vector,
+            model: "fake".to_owned(),
+        })
+    }
+
+    fn put_vectors(&self, entries: Vec<pb::VectorEntry>) -> i32 {
+        let mut state = self.lock();
+        let count = entries.len() as i32;
+        for mut entry in entries {
+            let record = VectorRecord {
+                text: entry.metadata.remove("text").unwrap_or_default(),
+                source_type: entry.metadata.remove("source_type").unwrap_or_default(),
+            };
+            state.vectors.insert(entry.id, record);
+        }
+        count
+    }
+
+    fn vectors_page(&self, req: &pb::GetVectorsRequest) -> pb::GetVectorsResponse {
+        let prefix = schema_prefix(req.schema.as_deref().unwrap_or_default());
+        let state = self.lock();
+        let matched: Vec<(&String, &VectorRecord)> = state
+            .vectors
+            .iter()
+            .filter(|(id, _)| id.starts_with(&prefix))
+            .collect();
+        let offset = req.offset.unwrap_or(0).max(0) as usize;
+        let limit = req.limit.unwrap_or(500).clamp(0, 2000) as usize;
+        pb::GetVectorsResponse {
+            total_count: matched.len() as i32,
+            dimension: 2,
+            records: matched
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(id, record)| pb::VectorRecord {
+                    node_id: id.clone(),
+                    text: record.text.clone(),
+                    source_type: record.source_type.clone(),
+                    timestamp: 0,
+                    vector: Vec::new(),
+                })
+                .collect(),
+        }
     }
 
     fn record_server_write(&self, node_type: &str) {
@@ -382,6 +471,16 @@ engine_impl! {
         request: Request<pb::QueryNodesRequest>,
     ) -> Result<Response<pb::QueryNodesResponse>, Status> {
         let req = request.get_ref();
+        let authorization = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        self.store
+            .lock()
+            .query_credentials
+            .push((req.schema.clone(), authorization));
         if !self.store.record_query(&req.node_type) {
             return Err(Status::unavailable(format!(
                 "fake vegapunk makes queries for {} unavailable",
@@ -454,10 +553,34 @@ engine_impl! {
     ) -> Result<Response<pb::SearchResponse>, Status> {
         Ok(Response::new(pb::SearchResponse::default()))
     }
+
+    async fn embed(
+        &self,
+        request: Request<pb::EmbedRequest>,
+    ) -> Result<Response<pb::EmbedResponse>, Status> {
+        self.store
+            .embed(&request.into_inner().text)
+            .map(Response::new)
+            .ok_or_else(|| Status::unavailable("fake vegapunk embed budget exhausted"))
+    }
+
+    async fn upsert_vectors(
+        &self,
+        request: Request<pb::UpsertVectorsRequest>,
+    ) -> Result<Response<pb::UpsertVectorsResponse>, Status> {
+        let upserted_count = self.store.put_vectors(request.into_inner().vectors);
+        Ok(Response::new(pb::UpsertVectorsResponse { upserted_count }))
+    }
+
+    async fn get_vectors(
+        &self,
+        request: Request<pb::GetVectorsRequest>,
+    ) -> Result<Response<pb::GetVectorsResponse>, Status> {
+        Ok(Response::new(self.store.vectors_page(request.get_ref())))
+    }
     }
     unimplemented {
         ingest: IngestRequest => IngestResponse,
-        upsert_vectors: UpsertVectorsRequest => UpsertVectorsResponse,
         delete_nodes: DeleteNodesRequest => DeleteNodesResponse,
         delete_edges: DeleteEdgesRequest => DeleteEdgesResponse,
         delete_vectors: DeleteVectorsRequest => DeleteVectorsResponse,
@@ -485,9 +608,7 @@ engine_impl! {
         get_stats: GetStatsRequest => GetStatsResponse,
         get_evaluation_history: GetEvaluationHistoryRequest => GetEvaluationHistoryResponse,
         list_recent_searches: ListRecentSearchesRequest => ListRecentSearchesResponse,
-        get_vectors: GetVectorsRequest => GetVectorsResponse,
         get_traceable_chain: GetTraceableChainRequest => GetTraceableChainResponse,
-        embed: EmbedRequest => EmbedResponse,
     }
 }
 

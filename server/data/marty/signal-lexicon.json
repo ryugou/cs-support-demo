@@ -1,0 +1,10 @@
+{
+  "signals": [
+    { "signal": "human_handoff_request", "class": "context", "surface_forms": ["担当者につないで", "担当者に代わって", "人間に代わって", "オペレーターにつないで", "オペレーターに代わって", "有人対応", "人と話したい", "担当者と話したい", "担当者にお願いします", "担当者に繋いで", "オペレーターに繋いで", "人に代わってください", "人に代わってほしい", "人に代わって欲しい", "人に代わってもらえ", "人に代わっていただ", "サポートにつないで"], "description": "担当者への取次・有人対応を明示的に希望する発話", "customer_label": "担当者への取次のご希望" },
+    { "signal": "order_delivery_question", "class": "context", "surface_forms": ["注文", "配送", "発送", "届かない", "届いていない", "お届け", "到着"], "description": "注文・配送・到着時期に関する個別の問い合わせ", "customer_label": "ご注文・配送に関するご質問" },
+    { "signal": "return_exchange_request", "class": "context", "surface_forms": ["返品", "交換したい", "交換してほしい", "返金", "キャンセル"], "description": "返品・交換・返金・キャンセルの希望や手続きの相談", "customer_label": "返品・交換に関するご相談" },
+    { "signal": "price_question", "class": "context", "surface_forms": ["料金", "価格", "値段", "いくらですか", "いくらでしょう", "おいくら"], "description": "公開されている価格の照会（個別の請求案件ではない一般的な価格の問い合わせ）", "customer_label": "価格に関するご質問" },
+    { "signal": "product_defect", "class": "context", "device_state": true, "surface_forms": ["故障", "壊れた", "破損", "折れた", "割れた", "ひびが入", "外れた", "初期不良"], "description": "商品の破損・不具合・初期不良の申告", "customer_label": "商品の破損・不具合に関するご相談" },
+    { "signal": "unclassified_risk", "class": "hazard", "surface_forms": [], "llm_only": true, "description": "既存のどの signal にも分類できないが、安全・契約・法務・商品破損などの懸念を含む発話（疑わしい場合に立てる）", "customer_label": "安全・契約・法務に関わるご相談" }
+  ]
+}

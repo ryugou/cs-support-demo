@@ -293,8 +293,11 @@ The verifier checks:
 ```sh
 cd server
 export VEGAPUNK_BEARER_TOKEN=...
+export CS_SUPPORT_ACCESS_VEGAPUNK_BEARER_TOKEN=...
 cargo run --bin cs-support-mcp -- --config config.toml
 ```
+
+`CS_SUPPORT_ACCESS_VEGAPUNK_BEARER_TOKEN` is a separate read-only credential for `cs-support-agents` and `cs-support-access`. Only a config that serves just `urtect` / `homesec` may omit it.
 
 Endpoint:
 

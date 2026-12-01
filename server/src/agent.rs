@@ -8,14 +8,17 @@ use crate::model::GraphNode;
 use crate::proto::graphrag::NodeResult;
 use crate::vegapunk::VegapunkClient;
 
+mod access;
 mod bootstrap;
 #[cfg(test)]
 pub(crate) mod fixture;
+mod owner;
 mod registration;
 #[cfg(test)]
 mod tests;
 mod token;
 
+pub use access::{read_access_token, RuntimeClients, ACCESS_TOKEN_ENV, ACCESS_TOKEN_FILE_ENV};
 pub use bootstrap::{BootstrapChange, BootstrappedAgent, ExistingAgentsBootstrap};
 pub use registration::NewAgent;
 pub use token::ExistingReplyKey;
@@ -93,11 +96,13 @@ impl FromStr for OwnerRole {
 pub struct OwnerUser {
     /// Stable identifier of the owner.
     pub user_id: String,
-    /// Google actor id (`google-sub:<sub>`) that identifies the owner, absent for an operator
+    /// Google actor id (`google-sub:<sub>`) that identifies the owner, absent for an owner
     /// registered without a Google login until one is bound.
     pub google_actor_id: Option<String>,
     /// Role of the owner.
     pub role: OwnerRole,
+    /// Display name given when the operator registered the owner in advance.
+    pub display_name: Option<String>,
 }
 
 /// Registered agent and the project it serves.
@@ -133,6 +138,7 @@ pub enum ReplyAuthError {
 #[derive(Clone)]
 pub struct AgentRegistry {
     client: VegapunkClient,
+    writable: bool,
 }
 
 fn agent_node_id(project_id: &str) -> String {
@@ -227,16 +233,20 @@ impl OwnerUser {
             "invalid owner record: unexpected node id or type"
         );
         let google_actor_id = attributes.get("google_actor_id").cloned();
-        let role = required_attribute(attributes, "role")?.parse()?;
         ensure!(
-            google_actor_id.as_deref().is_none_or(|id| !id.is_empty())
-                && (google_actor_id.is_some() || role == OwnerRole::Operator),
-            "invalid owner record: only an operator may lack a Google actor id"
+            google_actor_id.as_deref().is_none_or(|id| !id.is_empty()),
+            "invalid owner record: empty Google actor id"
         );
+        let display_name = attributes.get("display_name").cloned();
+        if let Some(name) = display_name.as_deref() {
+            owner::validate_owner_display_name(name)
+                .context("invalid owner record: malformed display name")?;
+        }
         Ok(Self {
             user_id: user_id.to_owned(),
             google_actor_id,
-            role,
+            role: required_attribute(attributes, "role")?.parse()?,
+            display_name,
         })
     }
 
@@ -247,6 +257,9 @@ impl OwnerUser {
         ];
         if let Some(google_actor_id) = &self.google_actor_id {
             attributes.push(("google_actor_id".to_owned(), google_actor_id.clone()));
+        }
+        if let Some(display_name) = &self.display_name {
+            attributes.push(("display_name".to_owned(), display_name.clone()));
         }
         GraphNode {
             id: owner_node_id(&self.user_id),
@@ -259,7 +272,19 @@ impl OwnerUser {
 impl AgentRegistry {
     /// Creates a registry that reads and writes the agent schema through `client`.
     pub fn new(client: VegapunkClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            writable: true,
+        }
+    }
+
+    /// Creates a registry that only reads the agent schema through `client`, for a running
+    /// service that authorizes requests and never registers owners, agents or tokens.
+    pub fn read_only(client: VegapunkClient) -> Self {
+        Self {
+            client,
+            writable: false,
+        }
     }
 
     /// Authorizes a reply API request for `project_id` with the presented bearer token.
@@ -342,13 +367,26 @@ impl AgentRegistry {
         key: &str,
         value: &str,
     ) -> Result<Option<NodeResult>> {
+        self.find_unique_where(node_type, &[(key, value)]).await
+    }
+
+    async fn find_unique_where(
+        &self,
+        node_type: &str,
+        conditions: &[(&str, &str)],
+    ) -> Result<Option<NodeResult>> {
+        let (sort_key, _) = conditions[0];
+        let filters = conditions
+            .iter()
+            .map(|&(key, value)| (key, "eq", value))
+            .collect();
         let page = self
             .client
             .query_nodes_sorted(
                 AGENT_SCHEMA,
                 node_type,
-                vec![(key, "eq", value)],
-                key,
+                filters,
+                sort_key,
                 "asc",
                 0,
                 DUPLICATE_CHECK_LIMIT,
@@ -359,15 +397,23 @@ impl AgentRegistry {
         match (page.total_count, nodes.next(), nodes.next()) {
             (0, None, None) => Ok(None),
             (1, Some(node), None)
-                if node.attributes.get(key).map(String::as_str) == Some(value) =>
+                if conditions.iter().all(|&(key, value)| {
+                    node.attributes.get(key).map(String::as_str) == Some(value)
+                }) =>
             {
                 Ok(Some(node))
             }
-            _ => bail!("invalid {node_type} record: ambiguous or unexpected result for \"{key}\""),
+            _ => bail!(
+                "invalid {node_type} record: ambiguous or unexpected result for \"{sort_key}\""
+            ),
         }
     }
 
     async fn write_node(&self, node: GraphNode) -> Result<()> {
+        ensure!(
+            self.writable,
+            "invalid agent registry: opened read-only for a running service"
+        );
         let written = self
             .client
             .upsert_nodes(vec![node])

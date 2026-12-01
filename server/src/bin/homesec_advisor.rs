@@ -14,13 +14,13 @@ use clap::Parser;
 use cs_support_mcp::{
     admin::{admin_router, mount_admin_api, AdminState},
     advisor::api::{advisor_api_router, AdvisorApiState},
+    agent::{read_access_token, RuntimeClients, ACCESS_TOKEN_ENV, ACCESS_TOKEN_FILE_ENV},
     config::{AdvisorConfig, AppConfig, ProjectConfig},
     harness::{egress::NgDictionary, Harness},
     llm::AnthropicClient,
     mcp::ToolService,
     oauth::{middleware::AuthState, verifier::GoogleTokenVerifier},
     staticui,
-    vegapunk::VegapunkClient,
 };
 use std::{
     env, fs,
@@ -40,6 +40,10 @@ struct Args {
     vegapunk_bearer_token: Option<String>,
     #[arg(long, env = "VEGAPUNK_BEARER_TOKEN_FILE")]
     vegapunk_bearer_token_file: Option<PathBuf>,
+    #[arg(long, env = ACCESS_TOKEN_ENV, hide_env_values = true)]
+    access_vegapunk_bearer_token: Option<String>,
+    #[arg(long, env = ACCESS_TOKEN_FILE_ENV)]
+    access_vegapunk_bearer_token_file: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -87,6 +91,12 @@ async fn main() -> Result<()> {
     // (CS 本体 `main.rs` はこの値を使うので、あちらでは検査が必要)。既定値は
     // 「お問い合わせありがとうございます…」という企業CS定型句で、design doc §2.1 の
     // ペルソナ規則が禁止する文面そのものでもある(codex レビュー2巡目 Warning)。
+    // advisor は営業時間を前提に連絡希望を伺うため、営業時間未登録の宣言は受け付けない。
+    anyhow::ensure!(
+        config.api.business_hours_registered,
+        "homesec_advisor needs registered business hours; remove [api] \
+         business_hours_registered = false and write [api.business_hours]"
+    );
     validate_business_hours_config(&config.api.business_hours)?;
     let advisor_cfg = config
         .advisor
@@ -94,12 +104,12 @@ async fn main() -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("[advisor] section is required for homesec_advisor"))?;
 
     let bearer_token = read_bearer_token(&args)?;
-    let vegapunk = VegapunkClient::connect_lazy_with_limits(
-        &config.vegapunk_endpoint,
-        &bearer_token,
-        config.grpc_limits(),
-    )
-    .context("configure vegapunk client")?;
+    let access_token = read_access_token(
+        args.access_vegapunk_bearer_token.as_deref(),
+        args.access_vegapunk_bearer_token_file.as_deref(),
+    )?;
+    let clients = RuntimeClients::connect(&config, &bearer_token, access_token.as_deref())?;
+    let vegapunk = clients.business.clone();
     let config_dir = args
         .config
         .parent()
@@ -229,7 +239,7 @@ async fn main() -> Result<()> {
     for project in config.projects.iter() {
         let auth_state = AuthState {
             verifier: verifier.clone(),
-            store: harness.store()?.clone(),
+            store: clients.actor_grants(),
             schema: project.schema.clone(),
             // advisor は `.well-known/oauth-protected-resource` を公開しない(MCP endpoint を
             // 持たないため)。この値は 401 応答の `WWW-Authenticate: Bearer resource_metadata=…`
@@ -286,7 +296,7 @@ async fn main() -> Result<()> {
         harness: harness.clone(),
         llm,
         ng,
-        agents: cs_support_mcp::agent::AgentRegistry::new(vegapunk.clone()),
+        agents: clients.agent_registry(),
         vegapunk,
         images_dir,
         public_host,
@@ -389,6 +399,7 @@ fn build_support_config(config: &AppConfig, advisor_cfg: &AdvisorConfig) -> AppC
         schema: advisor_cfg.support_schema.clone(),
         bearer_token: None,
         manual_schema: advisor_cfg.support_manual_schema,
+        project_id_env: None,
     }];
     support_config.harness.audit_log_path = advisor_cfg.support_audit_log_path.clone();
     support_config.harness.search_improvement_queue_path =
@@ -685,6 +696,8 @@ mod tests {
             config: PathBuf::from("config.toml"),
             vegapunk_bearer_token: Some("direct-token".to_string()),
             vegapunk_bearer_token_file: Some(path),
+            access_vegapunk_bearer_token: None,
+            access_vegapunk_bearer_token_file: None,
         };
         assert_eq!(read_bearer_token(&args).unwrap(), "direct-token");
     }
@@ -702,6 +715,8 @@ mod tests {
             config: PathBuf::from("config.toml"),
             vegapunk_bearer_token: None,
             vegapunk_bearer_token_file: Some(path),
+            access_vegapunk_bearer_token: None,
+            access_vegapunk_bearer_token_file: None,
         };
         assert_eq!(read_bearer_token(&args).unwrap(), "file-token");
     }
@@ -712,6 +727,8 @@ mod tests {
             config: PathBuf::from("config.toml"),
             vegapunk_bearer_token: None,
             vegapunk_bearer_token_file: None,
+            access_vegapunk_bearer_token: None,
+            access_vegapunk_bearer_token_file: None,
         };
         assert_eq!(read_bearer_token(&args).unwrap(), "");
     }

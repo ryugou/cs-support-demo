@@ -22,7 +22,7 @@ use crate::harness::name_confirmation::{
 use crate::harness::product_gate;
 use crate::harness::reply::{select_customer_history_for_jev, ReplyHistoryRole, ReplyHistoryTurn};
 use crate::harness::{
-    clarify, conv_state_from_attrs, escalation_reply, hours, time_pref, Harness, ReplyDraftPolicy,
+    clarify, conv_state_from_attrs, escalation_reply, time_pref, Harness, ReplyDraftPolicy,
     RequestContext,
 };
 use crate::mcp::ToolService;
@@ -318,6 +318,20 @@ fn arm_time_pref_solicitation(conv: &mut crate::harness::CaseConvState) {
     conv.time_pref_false_count = 0;
     conv.clarify_turns = 0;
     conv.escalation_confirmed = true;
+}
+
+/// 新しい取次を確定する。営業時間を登録した窓口では [`arm_time_pref_solicitation`] で希望時間帯を
+/// 伺い、登録していない窓口では伺わずに確定だけを記録する（時刻の目安を示せないまま希望時間帯を
+/// 聞くと、追加の確認を求めるうえ応じられる時間を約束できないため）。
+fn arm_handoff(conv: &mut crate::harness::CaseConvState, hours: &escalation_reply::SupportHours) {
+    if hours.asks_contact_time() {
+        arm_time_pref_solicitation(conv);
+    } else {
+        conv.awaiting_time_pref = false;
+        conv.time_pref_false_count = 0;
+        conv.clarify_turns = 0;
+        conv.escalation_confirmed = true;
+    }
 }
 
 /// `evaluate` の結果と会話状態から応答の種別を決める純関数（design doc §2 の決定表そのもの）。
@@ -697,8 +711,7 @@ async fn build_escalation_reply_text(
     allowlist: &product_gate::ProductAllowlist,
     request_id: &str,
     case_id: &str,
-    hours_label: &str,
-    out_of_hours_now: bool,
+    hours: &escalation_reply::SupportHours,
     conv: &mut crate::harness::CaseConvState,
     customer_reply_draft: Option<&str>,
     handoff_items: &[String],
@@ -706,31 +719,24 @@ async fn build_escalation_reply_text(
     if let Some(draft) = customer_reply_draft {
         if conv.is_already_escalated() {
             return (
-                escalation_reply::build_partial_answer_in_escalated_case(
+                escalation_reply::partial_answer_in_escalated_case(
                     draft,
                     handoff_items,
                     case_id,
-                    hours_label,
-                    out_of_hours_now,
+                    hours,
                 ),
                 false,
             );
         }
-        let block =
-            escalation_reply::build_deterministic_block(case_id, hours_label, out_of_hours_now);
+        let block = escalation_reply::handoff_block(case_id, hours);
         let reply_text =
             escalation_reply::assemble_partial_answer_reply(draft, handoff_items, &block);
-        arm_time_pref_solicitation(conv);
+        arm_handoff(conv, hours);
         return (reply_text, true);
     }
     if conv.is_already_escalated() {
         return (
-            escalation_reply::build_already_escalated_reply(
-                case_id,
-                hours_label,
-                conv.awaiting_time_pref,
-                out_of_hours_now,
-            ),
+            escalation_reply::already_escalated_reply(case_id, hours, conv.awaiting_time_pref),
             false,
         );
     }
@@ -762,9 +768,9 @@ async fn build_escalation_reply_text(
                 .to_string()
         },
     );
-    let block = escalation_reply::build_deterministic_block(case_id, hours_label, out_of_hours_now);
+    let block = escalation_reply::handoff_block(case_id, hours);
     let reply_text = escalation_reply::assemble_escalation_reply(&ack_text, &block);
-    arm_time_pref_solicitation(conv);
+    arm_handoff(conv, hours);
     (reply_text, true)
 }
 
@@ -772,16 +778,10 @@ pub(crate) fn compose_answer_reply_text(
     conv: &crate::harness::CaseConvState,
     text: String,
     case_id: &str,
-    hours_label: &str,
-    out_of_hours_now: bool,
+    hours: &escalation_reply::SupportHours,
 ) -> String {
     if conv.is_already_escalated() {
-        escalation_reply::build_answer_in_escalated_case(
-            &text,
-            case_id,
-            hours_label,
-            out_of_hours_now,
-        )
+        escalation_reply::answer_in_escalated_case(&text, case_id, hours)
     } else {
         text
     }
@@ -1835,7 +1835,8 @@ async fn reply_handler(
             Err(err) => return conv_state_load_failed(&err, &request_id, case_id),
         };
 
-        if conv.awaiting_time_pref {
+        // 営業時間を登録していない窓口は希望時間帯を伺わない（`arm_handoff`）ため、受付もしない。
+        if conv.awaiting_time_pref && state.config.api.registered_business_hours().is_some() {
             // `reply_drafter` が `None`（`[llm] enabled = false`）のときは時間帯抽出そのものが
             // 実行不能。抽出インフラ失敗と同じ経路（連続回数で自動解除）へ合流させる
             // （design doc §5）。
@@ -2149,21 +2150,17 @@ async fn reply_handler(
                 );
             }
 
-            let out_of_hours_now = !hours::is_within_business_hours(
-                &state.config.api.business_hours,
+            // 営業時間を登録していない窓口（`[api] business_hours_registered = false`）は、時刻を
+            // 案内せず希望時間帯も伺わない中立な取次にする（`SupportHours::Unregistered`）。
+            let support_hours = escalation_reply::SupportHours::at(
+                state.config.api.registered_business_hours(),
                 chrono::Utc::now(),
             );
-            let hours_label = hours::business_hours_label(&state.config.api.business_hours);
 
             match action {
                 ReplyAction::Answer(text) => {
-                    let reply_text = compose_answer_reply_text(
-                        &conv,
-                        text,
-                        &outcome.case_id,
-                        &hours_label,
-                        out_of_hours_now,
-                    );
+                    let reply_text =
+                        compose_answer_reply_text(&conv, text, &outcome.case_id, &support_hours);
                     ok_reply_response(
                         &state,
                         &ctx,
@@ -2301,8 +2298,7 @@ async fn reply_handler(
                         &allowlist,
                         &request_id,
                         &outcome.case_id,
-                        &hours_label,
-                        out_of_hours_now,
+                        &support_hours,
                         &mut conv,
                         partial_answer_draft_for_escalation(&outcome),
                         &outcome.handoff_items,
@@ -2368,6 +2364,16 @@ pub fn api_router(state: ApiState) -> Router {
     Router::new()
         .route("/{project_id}/api/reply", post(reply_handler))
         .with_state(state)
+}
+
+/// Routes of a reply-only service (`cs-support-mcp --reply-only`): the reply API of
+/// [`api_router`] and the health routes over `audit_logs`, and nothing else. The admin
+/// dashboard, the admin API, MCP and the OAuth routes are not mounted.
+pub fn reply_only_router(
+    state: ApiState,
+    audit_logs: Vec<Arc<crate::harness::audit::WormAuditLog>>,
+) -> Router {
+    crate::health::health_router(audit_logs).merge(api_router(state))
 }
 
 #[cfg(test)]
@@ -2918,6 +2924,23 @@ mod tests {
     /// `time_pref_extraction_error_count` を 0 に戻すと、抽出インフラが継続的に失敗している
     /// 状況で毎ターン `EscalationReply` に倒れるたびカウンタが 0 に巻き戻り、3 回連続到達に
     /// よる自動解除（`note_time_pref_extraction_failure`）が永久に到達不能になる。
+    #[test]
+    fn arm_handoff_asks_no_contact_time_when_the_hours_are_unregistered() {
+        let mut conv = default_conv_state();
+        conv.clarify_turns = 2;
+        arm_handoff(&mut conv, &escalation_reply::SupportHours::Unregistered);
+        assert!(conv.escalation_confirmed && conv.is_already_escalated());
+        assert!(!conv.awaiting_time_pref);
+        assert_eq!(conv.clarify_turns, 0);
+
+        let mut conv = default_conv_state();
+        arm_handoff(
+            &mut conv,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
+        );
+        assert!(conv.escalation_confirmed && conv.awaiting_time_pref);
+    }
+
     #[test]
     fn arm_time_pref_solicitation_does_not_touch_extraction_error_count() {
         let mut conv = default_conv_state();
@@ -3978,8 +4001,7 @@ mod tests {
             &allowlist,
             "req-1",
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
             &mut conv,
             None,
             &[],
@@ -4031,8 +4053,7 @@ mod tests {
             &allowlist,
             "req-1",
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
             &mut conv,
             None,
             &[],
@@ -4083,8 +4104,7 @@ mod tests {
             &allowlist,
             "req-1",
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
             &mut conv,
             None,
             &[],
@@ -4132,8 +4152,7 @@ mod tests {
             &allowlist,
             "req-1",
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
             &mut conv,
             None,
             &[],
@@ -4179,8 +4198,7 @@ mod tests {
             &allowlist,
             "req-1",
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
             &mut conv,
             None,
             &[],
@@ -4225,8 +4243,7 @@ mod tests {
             &allowlist,
             "req-1",
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
             &mut conv,
             None,
             &[],
@@ -4288,8 +4305,7 @@ mod tests {
             &allowlist,
             "req-1",
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
             &mut conv,
             None,
             &[],
@@ -4343,8 +4359,7 @@ mod tests {
             &allowlist,
             "req-1",
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
             &mut conv,
             None,
             &[],
@@ -4396,8 +4411,7 @@ mod tests {
             &allowlist,
             "req-1",
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
             &mut conv,
             Some(draft),
             &handoff_items,
@@ -4460,8 +4474,7 @@ mod tests {
             &allowlist,
             "req-1",
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
             &mut conv,
             Some(draft),
             &handoff_items,
@@ -4505,8 +4518,7 @@ mod tests {
             &allowlist,
             "req-1",
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
             &mut conv,
             Some(draft),
             &handoff_items,
@@ -4564,8 +4576,7 @@ mod tests {
                 &allowlist,
                 "req-1",
                 "case-12345678-abcd",
-                "平日 10:00〜18:00",
-                false,
+                &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
                 &mut conv,
                 Some(draft),
                 &handoff_items,
@@ -4601,8 +4612,7 @@ mod tests {
             &conv,
             "回答本文".to_string(),
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
         );
         assert_eq!(text, "回答本文");
     }
@@ -4615,8 +4625,7 @@ mod tests {
             &conv,
             "回答本文".to_string(),
             "case-12345678-abcd",
-            "平日 10:00〜18:00",
-            false,
+            &escalation_reply::SupportHours::registered("平日 10:00〜18:00", false),
         );
         assert_eq!(
             text,

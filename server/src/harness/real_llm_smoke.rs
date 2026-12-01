@@ -1327,8 +1327,12 @@ async fn run_escalated_followup_case(
              ReplyAction::Answer for an Allowed decision with a non-truncated draft, got {other:?}"
         ),
     };
-    let final_reply =
-        crate::api::compose_answer_reply_text(&conv, text, &case_id, &fx.hours_label, false);
+    let final_reply = crate::api::compose_answer_reply_text(
+        &conv,
+        text,
+        &case_id,
+        &escalation_reply::SupportHours::registered(fx.hours_label.clone(), false),
+    );
     let expected_reply = escalation_reply::build_answer_in_escalated_case(
         &draft_text,
         &case_id,

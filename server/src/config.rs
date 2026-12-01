@@ -124,7 +124,38 @@ pub struct ApiConfig {
     /// 聞き返し（ヒアリングループ）の上限ターン数（会話フロー v1.1 design doc §2）。
     pub clarify_max_turns: u32,
     /// 営業時間案内・希望時間帯の重なり判定に使う設定（design doc §6）。
+    /// `business_hours_registered = false` の窓口では読まない（[`ApiConfig::registered_business_hours`]）。
     pub business_hours: BusinessHoursConfig,
+    /// Whether this window has registered its hours for human support. `false` declares that the
+    /// operator has not decided them yet: a handoff then promises no time, shows no hours and
+    /// asks no preferred contact time, and `[api.business_hours]` must stay unwritten so that no
+    /// default or other window's hours can leak into the reply. Defaults to `true`, which keeps
+    /// the existing windows on `[api.business_hours]` (or its default) as before.
+    pub business_hours_registered: bool,
+}
+
+impl ApiConfig {
+    /// Returns the hours for human support when the window has registered them.
+    pub fn registered_business_hours(&self) -> Option<&BusinessHoursConfig> {
+        self.business_hours_registered
+            .then_some(&self.business_hours)
+    }
+
+    /// Rejects a window that declares unregistered hours and still writes `[api.business_hours]`.
+    ///
+    /// # Errors
+    /// Returns an error naming the section when both are declared.
+    pub fn validate_business_hours_declaration(&self) -> Result<()> {
+        if !self.business_hours_registered && self.business_hours != BusinessHoursConfig::default()
+        {
+            bail!(
+                "[api] business_hours_registered = false but [api.business_hours] is written; \
+                 remove the section while the hours are unregistered, or set \
+                 business_hours_registered = true to announce them"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Default for ApiConfig {
@@ -134,6 +165,7 @@ impl Default for ApiConfig {
             fallback_reply_text: default_fallback_reply_text(),
             clarify_max_turns: 3,
             business_hours: BusinessHoursConfig::default(),
+            business_hours_registered: true,
         }
     }
 }
@@ -143,7 +175,7 @@ fn default_fallback_reply_text() -> String {
 }
 
 /// 営業時間の設定（会話フロー v1.1 design doc §6）。祝日は考慮しない（v1.1 スコープ外）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct BusinessHoursConfig {
     /// `"mon-fri"` または `"everyday"`。
@@ -358,6 +390,11 @@ pub struct HarnessConfig {
     /// also applied to the advisor.
     #[serde(default)]
     pub excluded_known_resolution_ids: Vec<String>,
+    /// Sentence appended to the canned out-of-scope product reply, telling the customer where
+    /// to ask about products this window does not handle. Each window declares its own; when
+    /// absent, the reply only lists the window's own products. A blank value fails startup.
+    #[serde(default)]
+    pub out_of_scope_referral_text: Option<String>,
     /// 返信文下書きの `max_tokens`。signal 抽出用（`[llm] max_tokens`、既定 600）とは別枠。
     /// 返信文は数百字必要で、抽出用の上限では途中で切れる。
     #[serde(default = "default_reply_draft_max_tokens")]
@@ -409,6 +446,7 @@ impl Default for HarnessConfig {
             grading: GradingConfig::default(),
             customer_reply_draft_enabled: false,
             excluded_known_resolution_ids: Vec::new(),
+            out_of_scope_referral_text: None,
             customer_reply_draft_max_tokens: default_reply_draft_max_tokens(),
             default_escalation_route: default_escalation_route(),
             vector_route_enabled: false,
@@ -428,12 +466,26 @@ pub enum ManualSchemaKind {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProjectConfig {
+    /// Written in the file for the existing windows. A new agent's id is issued by the server, so
+    /// its config names an environment variable in `project_id_env` instead and leaves this empty.
+    #[serde(default)]
     pub project_id: String,
+    /// Written in the file together with `project_id`. Derived as `agent-<project_id>` when
+    /// `project_id_env` supplies the id.
+    #[serde(default)]
     pub schema: String,
     pub bearer_token: Option<String>,
     #[serde(default)]
     pub manual_schema: ManualSchemaKind,
+    /// Name of the environment variable that holds the server-issued `project_id` (UUID v4) of
+    /// this window. Resolved once by [`AppConfig::resolve_project_ids`] at load time.
+    #[serde(default)]
+    pub project_id_env: Option<String>,
 }
+
+/// Prefix of the physical schema the agent registry assigns to a new agent
+/// (`server/src/agent/registration.rs`).
+const NEW_AGENT_SCHEMA_PREFIX: &str = "agent-";
 
 impl AppConfig {
     pub fn load(path: &Path) -> Result<Self> {
@@ -446,7 +498,51 @@ impl AppConfig {
         if let Ok(endpoint) = env::var("VEGAPUNK_ENDPOINT") {
             config.vegapunk_endpoint = endpoint;
         }
+        config.resolve_project_ids(|name| env::var(name).ok())?;
         Ok(config)
+    }
+
+    /// Fills `project_id` and `schema` of every project that declares `project_id_env` from that
+    /// variable, and rejects a project left without an id or a schema.
+    ///
+    /// The value must be the UUID v4 the agent registry issued; the schema is the registry's
+    /// `agent-<project_id>`. A project that declares the variable must not also write an id or a
+    /// schema, so a stale value in the file can never override the issued one.
+    pub fn resolve_project_ids(&mut self, lookup: impl Fn(&str) -> Option<String>) -> Result<()> {
+        for project in &mut self.projects {
+            if let Some(var) = project.project_id_env.as_deref() {
+                if !project.project_id.is_empty() || !project.schema.is_empty() {
+                    bail!(
+                        "[[projects]] declares project_id_env = \"{var}\" and also writes \
+                         project_id or schema; remove them, the id comes from {var}"
+                    );
+                }
+                let raw = lookup(var).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[[projects]] project_id_env = \"{var}\" but {var} is not set; set it to \
+                         the project_id that manage_agents create-agent issued"
+                    )
+                })?;
+                let id = uuid::Uuid::parse_str(raw.trim())
+                    .ok()
+                    .filter(|id| id.get_version_num() == 4)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{var} is not a UUID v4; set it to the project_id that \
+                             manage_agents create-agent issued"
+                        )
+                    })?;
+                project.project_id = id.to_string();
+                project.schema = format!("{NEW_AGENT_SCHEMA_PREFIX}{id}");
+            }
+            if project.project_id.trim().is_empty() || project.schema.trim().is_empty() {
+                bail!(
+                    "every [[projects]] needs project_id and schema, or project_id_env for a \
+                     server-issued id"
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -791,6 +887,33 @@ tz = "UTC"
     }
 
     #[test]
+    fn business_hours_stay_registered_unless_a_window_declares_them_unregistered() {
+        let base = "bind_addr = \"127.0.0.1:3443\"\nvegapunk_endpoint = \"http://x:6840\"\n[[projects]]\nproject_id = \"p\"\nschema = \"s\"\n[api]\nenabled = true\n";
+        let existing: AppConfig = toml::from_str(base).unwrap();
+        assert_eq!(
+            existing.api.registered_business_hours(),
+            Some(&BusinessHoursConfig::default()),
+            "an existing window without the key keeps its hours"
+        );
+        existing.api.validate_business_hours_declaration().unwrap();
+
+        let unregistered: AppConfig =
+            toml::from_str(&format!("{base}business_hours_registered = false\n")).unwrap();
+        assert!(unregistered.api.registered_business_hours().is_none());
+        unregistered
+            .api
+            .validate_business_hours_declaration()
+            .unwrap();
+
+        let both: AppConfig = toml::from_str(&format!(
+            "{base}business_hours_registered = false\n[api.business_hours]\nstart = \"09:00\"\n"
+        ))
+        .unwrap();
+        let err = both.api.validate_business_hours_declaration().unwrap_err();
+        assert!(err.to_string().contains("[api.business_hours]"), "{err}");
+    }
+
+    #[test]
     fn admin_static_dir_defaults_when_absent() {
         let toml = r#"
 bind_addr = "127.0.0.1:3443"
@@ -1064,5 +1187,66 @@ schema = "s"
             Some(crate::vegapunk::KeepAlive::default()),
             "常駐サーバの h2 PING keepalive は既定のまま（config からは切れない）"
         );
+    }
+
+    fn window_config(project: &str) -> AppConfig {
+        toml::from_str(&format!(
+            "bind_addr = \"127.0.0.1:0\"\nvegapunk_endpoint = \"http://x:6840\"\n[[projects]]\n{project}\n"
+        ))
+        .expect("parse the window config")
+    }
+
+    #[test]
+    fn resolve_project_ids_takes_a_server_issued_id_from_the_named_variable() {
+        let mut config = window_config("project_id_env = \"WINDOW_ID\"");
+        let id = "7C1E9A52-3D4B-4F6A-8E2C-5B9D0A1F3E47";
+        config
+            .resolve_project_ids(|var| (var == "WINDOW_ID").then(|| format!(" {id}\n")))
+            .expect("a UUID v4 is accepted");
+        assert_eq!(config.projects[0].project_id, id.to_lowercase());
+        assert_eq!(
+            config.projects[0].schema,
+            format!("agent-{}", id.to_lowercase())
+        );
+    }
+
+    #[test]
+    fn resolve_project_ids_rejects_a_missing_or_malformed_id_and_a_written_one() {
+        let cases = [
+            ("project_id_env = \"WINDOW_ID\"", None, "is not set"),
+            (
+                "project_id_env = \"WINDOW_ID\"",
+                Some("marty"),
+                "not a UUID v4",
+            ),
+            (
+                "project_id_env = \"WINDOW_ID\"",
+                Some("7c1e9a52-3d4b-1f6a-8e2c-5b9d0a1f3e47"),
+                "not a UUID v4",
+            ),
+            (
+                "project_id_env = \"WINDOW_ID\"\nschema = \"urtect\"",
+                Some("7c1e9a52-3d4b-4f6a-8e2c-5b9d0a1f3e47"),
+                "also writes",
+            ),
+            ("schema = \"urtect\"", None, "needs project_id and schema"),
+        ];
+        for (project, value, expected) in cases {
+            let mut config = window_config(project);
+            let err = config
+                .resolve_project_ids(|_| value.map(ToString::to_string))
+                .expect_err(project);
+            assert!(err.to_string().contains(expected), "{project}: {err}");
+        }
+    }
+
+    #[test]
+    fn resolve_project_ids_keeps_the_existing_windows_as_written() {
+        let mut config = window_config("project_id = \"urtect\"\nschema = \"urtect\"");
+        config
+            .resolve_project_ids(|_| panic!("an existing window reads no variable"))
+            .expect("the written id is kept");
+        assert_eq!(config.projects[0].project_id, "urtect");
+        assert_eq!(config.projects[0].schema, "urtect");
     }
 }

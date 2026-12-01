@@ -4,25 +4,28 @@ use super::registration::{LegacyAgent, LEGACY_AGENTS};
 use super::token::ExistingReplyKey;
 use super::{Agent, AgentRegistry, OwnerRole, OwnerUser};
 
-const INITIAL_OPERATOR_USER_ID: &str = "1";
+pub(super) const INITIAL_OPERATOR_USER_ID: &str = "1";
 
-/// Change that a bootstrap run made to one registry record.
+/// Change that a bootstrap run or an owner registration made to one registry record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootstrapChange {
     /// The record was created.
     Created,
     /// The existing agent had no reply API key and the given key was bound to it.
     KeyBound,
+    /// The existing owner had no Google login and the given subject was bound to it.
+    LoginBound,
     /// The record was already registered as requested and was left as it is.
     Unchanged,
 }
 
 impl BootstrapChange {
-    /// Returns the name printed in the bootstrap report.
+    /// Returns the name printed in the registration report.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Created => "created",
             Self::KeyBound => "key_bound",
+            Self::LoginBound => "login_bound",
             Self::Unchanged => "unchanged",
         }
     }
@@ -100,6 +103,7 @@ impl AgentRegistry {
             user_id: INITIAL_OPERATOR_USER_ID.to_owned(),
             google_actor_id: None,
             role: OwnerRole::Operator,
+            display_name: None,
         };
         self.write_node(operator.to_node()).await?;
         Ok((operator, BootstrapChange::Created))

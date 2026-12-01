@@ -344,9 +344,160 @@ pub fn build_partial_answer_in_escalated_case(
     )
 }
 
+/// Hours for human support that a handoff reply may show to the customer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupportHours {
+    /// Hours the window registered in `[api.business_hours]`, with whether the reply is sent
+    /// outside them.
+    Registered {
+        /// Customer-facing label such as `"平日 10:00〜18:00"`.
+        label: String,
+        /// Whether the current time is outside the registered hours.
+        out_of_hours_now: bool,
+    },
+    /// The window has not registered its hours (`[api] business_hours_registered = false`).
+    /// The reply shows no hours, promises no time and asks no preferred contact time.
+    Unregistered,
+}
+
+impl SupportHours {
+    /// Registered hours with their label.
+    pub fn registered(label: impl Into<String>, out_of_hours_now: bool) -> Self {
+        Self::Registered {
+            label: label.into(),
+            out_of_hours_now,
+        }
+    }
+
+    /// Hours of `cfg` at `now_utc`, or [`SupportHours::Unregistered`] when the window has none.
+    pub fn at(
+        cfg: Option<&crate::config::BusinessHoursConfig>,
+        now_utc: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        match cfg {
+            Some(cfg) => Self::registered(
+                crate::harness::hours::business_hours_label(cfg),
+                !crate::harness::hours::is_within_business_hours(cfg, now_utc),
+            ),
+            None => Self::Unregistered,
+        }
+    }
+
+    /// Whether a new handoff asks the customer for a preferred contact time. Only registered
+    /// hours give the customer a range to choose from.
+    pub fn asks_contact_time(&self) -> bool {
+        matches!(self, Self::Registered { .. })
+    }
+}
+
+/// Deterministic block of a new handoff for `hours`: the registered form of
+/// [`build_deterministic_block`], or only the reference number when the hours are unregistered.
+pub fn handoff_block(case_id: &str, hours: &SupportHours) -> String {
+    match hours {
+        SupportHours::Registered {
+            label,
+            out_of_hours_now,
+        } => build_deterministic_block(case_id, label, *out_of_hours_now),
+        SupportHours::Unregistered => case_ref_line(case_id),
+    }
+}
+
+/// [`build_already_escalated_reply`] for `hours`. Unregistered hours add neither the contact time
+/// request nor the out-of-hours line.
+pub fn already_escalated_reply(
+    case_id: &str,
+    hours: &SupportHours,
+    awaiting_time_pref: bool,
+) -> String {
+    match hours {
+        SupportHours::Registered {
+            label,
+            out_of_hours_now,
+        } => build_already_escalated_reply(case_id, label, awaiting_time_pref, *out_of_hours_now),
+        SupportHours::Unregistered => [
+            ALREADY_ESCALATED_ACK_TEXT.to_string(),
+            case_ref_line(case_id),
+        ]
+        .join("\n"),
+    }
+}
+
+/// [`build_answer_in_escalated_case`] for `hours`.
+pub fn answer_in_escalated_case(draft: &str, case_id: &str, hours: &SupportHours) -> String {
+    let (label, out_of_hours_now) = registered_parts(hours);
+    build_answer_in_escalated_case(draft, case_id, label, out_of_hours_now)
+}
+
+/// [`build_partial_answer_in_escalated_case`] for `hours`.
+pub fn partial_answer_in_escalated_case(
+    draft: &str,
+    handoff_labels: &[String],
+    case_id: &str,
+    hours: &SupportHours,
+) -> String {
+    let (label, out_of_hours_now) = registered_parts(hours);
+    build_partial_answer_in_escalated_case(draft, handoff_labels, case_id, label, out_of_hours_now)
+}
+
+/// The label and out-of-hours flag of registered hours. Unregistered hours never show the
+/// out-of-hours line, so their (unused) label is empty.
+fn registered_parts(hours: &SupportHours) -> (&str, bool) {
+    match hours {
+        SupportHours::Registered {
+            label,
+            out_of_hours_now,
+        } => (label, *out_of_hours_now),
+        SupportHours::Unregistered => ("", false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- SupportHours ----
+
+    #[test]
+    fn unregistered_hours_give_a_neutral_handoff_with_only_the_reference_number() {
+        let case_id = "case-12345678-abcd";
+        let hours = SupportHours::Unregistered;
+        assert!(!hours.asks_contact_time());
+        let replies = [
+            handoff_block(case_id, &hours),
+            already_escalated_reply(case_id, &hours, true),
+            answer_in_escalated_case("回答", case_id, &hours),
+            partial_answer_in_escalated_case("回答", &["価格".to_string()], case_id, &hours),
+        ];
+        assert_eq!(replies[0], "受付番号: 12345678");
+        for reply in replies {
+            assert!(reply.contains("受付番号: 12345678"), "{reply}");
+            for word in ["対応時間", "時間外", "希望時間帯", "〜"] {
+                assert!(!reply.contains(word), "{word} in {reply}");
+            }
+        }
+    }
+
+    #[test]
+    fn registered_hours_keep_the_existing_handoff_text() {
+        let case_id = "case-12345678-abcd";
+        let label = "平日 10:00〜18:00";
+        for out_of_hours_now in [false, true] {
+            let hours = SupportHours::registered(label, out_of_hours_now);
+            assert!(hours.asks_contact_time());
+            assert_eq!(
+                handoff_block(case_id, &hours),
+                build_deterministic_block(case_id, label, out_of_hours_now)
+            );
+            assert_eq!(
+                already_escalated_reply(case_id, &hours, true),
+                build_already_escalated_reply(case_id, label, true, out_of_hours_now)
+            );
+            assert_eq!(
+                answer_in_escalated_case("回答", case_id, &hours),
+                build_answer_in_escalated_case("回答", case_id, label, out_of_hours_now)
+            );
+        }
+    }
 
     fn ng() -> NgDictionary {
         NgDictionary::from_json(

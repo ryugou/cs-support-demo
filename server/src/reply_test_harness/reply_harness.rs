@@ -13,7 +13,7 @@ use super::llm_stub::LlmStub;
 use super::temp_dir::TempDir;
 use super::PROJECT_ID;
 use crate::agent::fixture::{issue_token, seed_agent, OPERATOR_SUB};
-use crate::agent::{AgentKind, AgentRegistry, ExistingReplyKey, OwnerRole};
+use crate::agent::{AgentKind, AgentRegistry, ExistingReplyKey, OwnerRole, RuntimeClients};
 use crate::api::{api_router, ApiState};
 use crate::config::{AppConfig, ProjectConfig};
 use crate::harness::audit::WormAuditLog;
@@ -117,6 +117,17 @@ impl ReplyHarness {
 
     pub(crate) fn api_state(&self) -> ApiState {
         self.state.clone()
+    }
+
+    /// Authorizes later reply API requests as a running service does, with the business
+    /// credential of the harness and `access_token` for access checks.
+    pub(crate) fn serve_with_runtime_clients(
+        &mut self,
+        access_token: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let clients = RuntimeClients::connect(&self.state.config, "", access_token)?;
+        self.state.agents = clients.agent_registry();
+        Ok(())
     }
 
     pub(crate) fn harness(&self) -> &Harness {
@@ -354,6 +365,7 @@ fn add_other_projects(config: &mut AppConfig, others: &[Fixture]) {
             schema: other.schema().to_string(),
             bearer_token: None,
             manual_schema,
+            project_id_env: None,
         });
     }
 }

@@ -209,6 +209,7 @@ pub struct ProductAllowlist {
     names: HashMap<String, String>,
     aliases: HashMap<String, Vec<String>>,
     withholds_models: bool,
+    out_of_scope_referral: Option<String>,
 }
 
 impl ProductAllowlist {
@@ -249,7 +250,15 @@ impl ProductAllowlist {
             names: HashMap::new(),
             aliases: HashMap::new(),
             withholds_models: false,
+            out_of_scope_referral: None,
         }
+    }
+
+    /// Attaches the sentence that the canned out-of-scope reply appends after the catalog
+    /// (`[harness] out_of_scope_referral_text`). `None` appends nothing.
+    pub(crate) fn with_out_of_scope_referral(mut self, referral: Option<String>) -> Self {
+        self.out_of_scope_referral = referral;
+        self
     }
 
     /// Returns the catalog products in model order as `(model, name)`; the name is `Some` only when the product master gives one that is non-empty and differs from the model.
@@ -368,6 +377,7 @@ impl ProductAllowlist {
                 .filter(|(model, _)| kept(model))
                 .map(|(model, aliases)| (model.clone(), aliases.clone()))
                 .collect(),
+            out_of_scope_referral: self.out_of_scope_referral.clone(),
             ..Self::from_models(models)
         }
     }
@@ -731,13 +741,19 @@ pub fn confirmed_foreign_reference<'a>(
 }
 
 /// §4 の取扱外定型応答をコードで組み立てる（LLM 不使用・プレーンテキスト）。
+///
+/// 取扱外製品の問い合わせ先の案内は窓口ごとに異なるため、コードには持たず、allowlist に
+/// 付けた `[harness] out_of_scope_referral_text` だけを末尾に足す（未設定なら足さない）。
 pub fn build_out_of_scope_reply(detected_model: &str, allowlist: &ProductAllowlist) -> String {
-    format!(
+    let mut text = format!(
         "申し訳ありません。{detected_model} は当社では取り扱いがございません。\
-         当社で取り扱っている製品は {} です。\
-         その他の Alarm.com 製品につきましては、ご購入元または Alarm.com 社へお問い合わせください。",
+         当社で取り扱っている製品は {} です。",
         allowlist.display_list()
-    )
+    );
+    if let Some(referral) = &allowlist.out_of_scope_referral {
+        text.push_str(referral);
+    }
+    text
 }
 
 /// 製品マスタ（Product ノード）から取扱 allowlist を取得し、schema 単位に TTL キャッシュする
@@ -751,6 +767,7 @@ pub struct ProductGate {
     client: Arc<VegapunkClient>,
     allowlist_cache: SchemaCache<ProductAllowlist>,
     company_cache: SchemaCache<Vec<RegisteredCompany>>,
+    out_of_scope_referral: Option<String>,
 }
 
 impl ProductGate {
@@ -763,7 +780,15 @@ impl ProductGate {
             client,
             allowlist_cache: SchemaCache::new("product allowlist", ttl),
             company_cache: SchemaCache::new("company names", ttl),
+            out_of_scope_referral: None,
         }
+    }
+
+    /// Sets the sentence appended to the canned out-of-scope reply of every allowlist this gate
+    /// fetches (`[harness] out_of_scope_referral_text`).
+    pub fn with_out_of_scope_referral(mut self, referral: Option<String>) -> Self {
+        self.out_of_scope_referral = referral;
+        self
     }
 
     pub async fn allowlist(&self, schema: &str) -> Result<Arc<ProductAllowlist>> {
@@ -779,7 +804,8 @@ impl ProductGate {
             .await
             .context("query product allowlist (Product nodes) from vegapunk")?;
         validate_product_nodes(&nodes, schema, PRODUCT_QUERY_LIMIT)?;
-        let allowlist = ProductAllowlist::from_nodes(nodes);
+        let allowlist = ProductAllowlist::from_nodes(nodes)
+            .with_out_of_scope_referral(self.out_of_scope_referral.clone());
         validate_allowlist_not_empty(&allowlist, schema)?;
         Ok(allowlist)
     }
@@ -2109,7 +2135,23 @@ mod tests {
         assert!(text.contains(
             "ADC-V523、ADC-V523X、ADC-V724、ADC-V724X、ADC-VC727P、ADC-VC729P、ADC-VC827P"
         ));
-        assert!(text.contains("Alarm.com 社へお問い合わせください"));
+    }
+
+    #[test]
+    fn out_of_scope_reply_appends_only_the_referral_declared_for_the_window() {
+        let without = build_out_of_scope_reply("X-1", &fixture_allowlist());
+        assert!(without.ends_with("ADC-VC827P です。"), "{without}");
+        assert!(!without.contains("Alarm.com"), "{without}");
+
+        let referral = "その他の製品はご購入元へお問い合わせください。";
+        let allow = fixture_allowlist()
+            .with_out_of_scope_referral(Some(referral.to_string()))
+            .excluding_models(&["ADC-V523".to_string()]);
+        let with = build_out_of_scope_reply("X-1", &allow);
+        assert!(
+            with.ends_with(&format!("ADC-VC827P です。{referral}")),
+            "{with}"
+        );
     }
 
     // ---- ProductGate（design doc §2 / §6: キャッシュ利用・stale 利用・初回失敗→エラー） ----

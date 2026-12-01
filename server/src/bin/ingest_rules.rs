@@ -336,6 +336,8 @@ mod tests {
     const BUNDLED_URTECT_RULES: &str = include_str!("../../data/urtect/rules.json");
     /// `hearing` を持たない従来形式のファイル（後方互換の確認用）。
     const SAMPLE_RULES: &str = include_str!("../../data/rules.sample.json");
+    /// The rules file of the golf window (`server/config.marty.toml`).
+    const BUNDLED_MARTY_RULES: &str = include_str!("../../data/marty/rules.json");
 
     /// CLI と同じパース経路（`parse_rules_file`）で読む。未知フィールドの拒否もここで効く。
     fn parse_rules(body: &str) -> RulesFile {
@@ -852,6 +854,7 @@ mod tests {
         for (name, body) in [
             ("server/data/urtect/rules.json", BUNDLED_URTECT_RULES),
             ("server/data/rules.sample.json", SAMPLE_RULES),
+            ("server/data/marty/rules.json", BUNDLED_MARTY_RULES),
         ] {
             let rules = parse_rules(body);
             let rule_nodes = build_escalation_rule_nodes("urtect", &rules.escalation_rules)

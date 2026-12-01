@@ -1,0 +1,8 @@
+{
+  "escalation_rules": [
+    { "rule_id": "test-window-return", "condition": ["return_exchange_request"], "owner": "support_desk", "route": "support_desk", "binding": "mandatory" }
+  ],
+  "prohibited_domains": [
+    { "domain_id": "test-window-defect", "domain_signals": ["product_defect"], "pattern": [], "route": "support_desk", "binding": "mandatory" }
+  ]
+}
