@@ -88,6 +88,7 @@ struct WindowOptions {
     hours: Option<BusinessHoursConfig>,
     /// Rules file seeded for the test (`None` keeps `data/marty/rules.json`).
     rules_file: Option<&'static str>,
+    extend_fixture: Option<fn(Fixture) -> Fixture>,
 }
 
 impl WindowService {
@@ -109,10 +110,14 @@ impl WindowService {
         assert_eq!(config.projects.len(), 1, "the window serves one project");
         let project_id = config.projects[0].project_id.clone();
         let schema = config.projects[0].schema.clone();
-        window_fixture(
+        let fixture = window_fixture(
             &schema,
             options.rules_file.unwrap_or("data/marty/rules.json"),
-        )
+        );
+        match options.extend_fixture {
+            Some(extend) => extend(fixture),
+            None => fixture,
+        }
         .seed(h.store());
 
         let dir = TempDir::new();
@@ -323,7 +328,7 @@ async fn the_window_answers_from_its_own_manual_with_the_common_flow() {
     let draft = turn.requests_of(LlmKind::Reply);
     assert_eq!(draft.len(), 1, "{turn:?}");
     assert!(draft[0].user.contains(GRIP_BODY), "{}", draft[0].user);
-    assert!(draft[0].system.contains(DRIVER), "{}", draft[0].system);
+    assert!(draft[0].user.contains(DRIVER), "{}", draft[0].user);
     assert_no_urtect(&turn);
     assert!(h
         .case_attributes_in(&window.schema, &turn.case_id)
@@ -839,3 +844,5 @@ fn the_committed_window_config_declares_no_hours_no_rules_and_semantic_search() 
         "no unrequested health signal"
     );
 }
+
+mod catalog_evidence;
