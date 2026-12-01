@@ -1,0 +1,65 @@
+# ゴルフ用品の相談窓口（marty）の Cloud Run 構成。CS Support の通常の応答経路
+# （`cs-support-mcp` バイナリ、`POST /{project_id}/api/reply`）をそのまま使い、この窓口に固有の値だけを
+# ここで宣言する。判定・聞き返し・候補の確認・取次の挙動は全窓口で共通のコードが担う。
+#
+# 起動は応答 API 専用モード（`cs-support-mcp --config config.marty.toml --reply-only`）で行う。
+# 公開するのは `POST /{project_id}/api/reply` と `/livez`・`/healthz` だけで、管理画面・管理 API・MCP・
+# OAuth のルートは登録しない。そのため CS_SUPPORT_PUBLIC_DOMAIN・Google OAuth のクライアント ID と
+# シークレット・CS_SUPPORT_OAUTH_SIGNING_KEY は不要で、読まない（admin_static_dir も書かない）。
+#
+# 製品・社名・マニュアル・承認済みの回答は、この窓口の主スキーマ（agent-<project_id>）に投入した
+# データだけを使う。この窓口に固有の取次ルール・禁止領域は持たない（data/marty/rules.json は空）。
+# 顧客が明示的に担当者を希望した場合は、全窓口共通の取次（rules::with_common_explicit_handoff）で
+# 取り次ぐ。URTECT の型番・Alarm.com の案内文・営業時間・取次ルールは引き継がない。
+# bind_addr / vegapunk_endpoint は BIND_ADDR / VEGAPUNK_ENDPOINT の env で上書きされる。
+bind_addr = "0.0.0.0:8080"
+vegapunk_endpoint = "http://10.10.0.2:6840"
+
+# project_id はサーバが発行した UUID v4（manage_agents create-agent の出力）を env で渡す。
+# 主スキーマは `agent-<project_id>` として導出する（server/src/config.rs::resolve_project_ids）。
+# この窓口のサービスには、この 1 件だけを置く。
+[[projects]]
+project_id_env = "CS_SUPPORT_PROJECT_ID"
+manual_schema = "manual_v1"
+
+# 監査ログは他の窓口と別のファイルにする（同じファイルへ別プロセスから追記すると hash chain が壊れる）。
+[harness]
+audit_log_path = "/data/audit/marty/audit.jsonl"
+search_improvement_queue_path = "/data/audit/marty/search-improvement-queue.jsonl"
+signal_lexicon_path = "data/marty/signal-lexicon.json"
+ng_dictionary_path = "data/marty/ng-dictionary.json"
+policy = "escalate_unless_answerable"
+default_escalation_route = "support_desk"
+# 意味検索（ベクトル経路）。この窓口のマニュアルの embeddings を投入したうえで使う前提で有効にする。
+vector_route_enabled = true
+manual_scoring_v2_enabled = true
+customer_reply_draft_enabled = true
+customer_reply_draft_max_tokens = 1500
+# out_of_scope_referral_text は置かない（取扱外の製品には、この窓口の取扱一覧だけを案内する）。
+
+[harness.thresholds]
+low = 0.6
+mid = 0.8
+high = 0.95
+
+[harness.grading]
+promote_approvals = 3
+promote_approvers = 2
+promote_max_rejection_rate = 0.2
+demote_rejections = 2
+
+[llm]
+enabled = true
+max_tokens = 600
+
+[api]
+enabled = true
+clarify_max_turns = 3
+# 有人サポートの受付時間はこの窓口の運用者が決めていない。取次では受付番号と「担当者が確認のうえ
+# 連絡する」旨だけを伝え、時刻・時間外の案内を出さず、希望時間帯も伺わない。決まったら
+# この行を消し、[api.business_hours] に days / start / end / tz を書く（併記すると起動しない）。
+business_hours_registered = false
+
+# Jev の質問定義は URTECT の型番と症状を前提にしているため、この窓口では使わない。
+[jev]
+enabled = false

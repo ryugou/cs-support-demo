@@ -83,7 +83,8 @@ fn current_out_of_scope_reply(model: &str) -> String {
             ]
             .map(ToString::to_string)
             .to_vec(),
-        ),
+        )
+        .with_out_of_scope_referral(crate::reply_test_harness::urtect_out_of_scope_referral()),
     )
 }
 

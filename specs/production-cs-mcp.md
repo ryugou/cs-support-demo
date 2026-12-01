@@ -91,20 +91,47 @@ CS Support と Homesec Advisor は vegapunk API 経由で業務データを読�
 所有ユーザとエージェントは vegapunk の `cs-support-agents` schema（`schema/cs-support-agents.yml`）に保存します。運用者は `manage_agents` CLI から登録やトークンの再発行を行います。[運用手順](../docs/runbooks/agent-registry-and-reply-tokens.md)
 
 - `OwnerUser` は `user_id` と `role`（`operator` または `customer`）を持ちます。初期登録が作成する運用者の ID は `1` です。既に運用者がいる場合はその ID を使います。Google の主体を登録する場合の `google_actor_id`（`google-sub:<sub>`）は所有ユーザ間で一意で、`operator` は一人だけです。
+- 運用者は、ログイン前の顧客を `register-customer` で `user_id` と表示名（`OwnerUser.display_name`）を指定して事前登録できます。`google_actor_id` は持たず、仮の主体 ID も作りません。同じ ID・表示名・`customer` の再実行は変更なしで成功し、同じ ID を別の表示名・ロールで、または同じ表示名を別の ID で登録する要求は拒否します。ID `1` は運用者用に予約します。後日、検証済みの `sub` を `bind-google-login` で同じ `user_id` に紐づけます。同じ `sub` の再実行は変更なしで成功し、ほかの所有ユーザに紐づいた `sub` や、別の `sub` に紐づいた所有ユーザへの紐づけは拒否します。`OwnerUser.display_name` は任意属性の追加のため、schema の `version` は 1 のままです。
 - `Agent` は `project_id`、`owner_user_id`、`schema`、`kind`（`cs_support` または `advisor`）、`display_name`、advisor だけが持つ `support_project_id`、発行済みの場合の `token_hash` を一つのノードに持ちます。ノード ID は `project_id` から決まります。
-- 新規作成では、サーバが `project_id` を UUID v4 で発行します。CLI には `project_id` を指定する引数がありません。主スキーマ名は `agent-<project_id>` として割り当てます。異なるエージェントが同時に作成されても、同じ物理スキーマ名を指定して共有することはできません。所有ユーザが未登録の場合も拒否します。
+- 新規作成では、サーバが `project_id` を UUID v4 で発行します。CLI には `project_id` を指定する引数がありません。主スキーマ名は `agent-<project_id>` として割り当てます。異なるエージェントが同時に作成されても、同じ物理スキーマ名を指定して共有することはできません。所有ユーザが未登録の場合も拒否します。同じ所有ユーザに同じ表示名のエージェントがある場合、種別と連携先が同じならそのエージェントを返して新たに作成せず、異なれば拒否します。
 - 初回の `bootstrap-existing-agents` は表の ID・schema・種別と `homesec` の連携先 `urtect` を使い、既存二件を運用者の所有として登録します。既に設定した所有者と応答キーは再実行後も維持します。
 - advisor の連携先は、同じ所有者の `cs_support` エージェントに限ります。登録時と応答 API の各要求で照合し、要求時は連携先の schema がサービスに設定した `support_schema` と一致することも確認します。
 - 新たに発行する応答トークンは `csat_` に続く 32 バイトの OS 乱数（base64url）です。既存二件のキーも新しいトークンも、各エージェントには SHA-256 のハッシュだけを保存します。発行・再発行はエージェントノードの `token_hash` を一回の更新で置き換えるため、有効なトークンは常に一つで、旧トークンは更新完了後に 401 になります。ほかのエージェントのノードは変更しません。新たに発行する平文は運用者が指定した新規ファイル（`0600`、既存ファイル・シンボリックリンクは拒否）にだけ書き出します。書き込み結果が通信障害で不明な場合は、運用者用ファイルを保持してエラーを返します。
 - 応答 API は、トークンのハッシュでエージェントを検索し、パスの `project_id` と一致しなければ 403 を返します。続いて、サービスの config に同じ `project_id` があり、schema と種別が `cs-support-agents` の登録内容と一致することを確認します。不在は 404、不一致は 503 です。認可が成功してから案件の読み書きと応答生成を行います。
-- 応答 API のサービス主体（`ServicePrincipal`）と、管理 API・MCP の担当者照合（`cs-support-access`）は変更していません。
+- 応答 API のサービス主体（`ServicePrincipal`）と、管理 API・MCP の担当者照合（`cs-support-access`）の判定は変更していません。
+- 実行中のサービスは、業務データを `VEGAPUNK_BEARER_TOKEN` の接続で、`cs-support-agents` と `cs-support-access` の照合を `CS_SUPPORT_ACCESS_VEGAPUNK_BEARER_TOKEN`（または `_FILE`）の接続で読みます。照合側の登録簿は読み取り専用で開き、書き込みを拒否します。照合用の資格情報を省略できるのは、config の全 project が既存二件（`urtect`・`homesec`、advisor の連携先 `urtect`）の場合だけで、このときは業務用の接続を照合にも使います。それ以外のサービスは照合用の資格情報が無い場合や業務用と同じ値の場合に起動しません。
 
 初版で残す事項は次のとおりです。
 
-- 既存の `urtect` と `homesec` の vegapunk 接続用トークンは後続作業で分けます。移行時は Homesec Advisor の製品サポート連携が継続できることを確認します。
+- 既存の `urtect` と `homesec` の vegapunk 接続用トークンと、両者の照合用接続は後続作業で分けます。移行時は Homesec Advisor の製品サポート連携が継続できることを確認します。
 - 提供する `project_id` と schema の対応は、各サービスの config `[[projects]]` にも残ります。`cs-support-agents` と config の不一致は 503 で検出します。MCP・管理 API・応答 API の提供先を DB から読む移行は後段で行います。新規エージェントを提供するには、config への追加とデプロイが必要です。
-- vegapunk に条件付き書き込みが無いため、所有ユーザの `google_actor_id` の一意性と運用者の唯一性は、書き込み前の照会で確認します。初版の所有ユーザ登録は一人の運用者が順に実行します。
+- vegapunk に条件付き書き込みが無いため、所有ユーザの `google_actor_id` の一意性、運用者の唯一性、事前登録した表示名と、同じ所有者・表示名のエージェントの一意性は、書き込み前の照会で確認します。初版の所有ユーザ登録とエージェント作成は一人の運用者が順に実行します。
 - 所有者の変更（引き渡し）、トークンの失効だけを行う操作、登録した所有ユーザとエージェントの一覧表示、管理画面からの再発行、公開サインアップ、Web 連携は未実装です。
+
+### 窓口ごとの宣言（2026-12-01）
+
+すべての CS Support 窓口は、同じ応答 API と判定処理を使います。資料で答えられる質問には根拠に基づいて答え、名称の表記が登録名称と一致しない場合は候補を示して確認し、製品などの判断材料が足りない場合は顧客に確認し、確認後も資料で答えられない場合は担当者へ取り次ぎます。窓口に固有の内容は、窓口名で分岐するコードではなく、次の宣言とその窓口の主スキーマのデータで与えます。
+
+| 宣言する場所 | 内容 |
+| --- | --- |
+| 主スキーマ | 製品（`Product`）、社名（`Company`）、マニュアル（`Manual` / `ManualSection`）、承認済みの回答、取次ルール（`EscalationRule`）、禁止領域（`ProhibitedDomain`） |
+| サービスの config | `[[projects]]`、signal 語彙と NG 辞書のパス、有人サポートの受付時間（`[api.business_hours]`、または未登録を示す `[api] business_hours_registered = false`）、取扱外の製品を聞かれたときの問い合わせ先の案内（`[harness] out_of_scope_referral_text`）、Jev の利用、監査ログの保存先 |
+
+- 新規エージェントの config は `project_id` を書かず、`[[projects]] project_id_env` に、サーバが発行した `project_id` を入れる環境変数名を書きます。起動時にその値が UUID v4 であることを確認し、主スキーマを `agent-<project_id>` とします。値が無い場合、UUID v4 でない場合、`project_id_env` と `project_id`・`schema` を併記した場合は起動しません。
+- 取扱外の製品への定型応答は、その窓口の取扱製品の一覧で終わります。`out_of_scope_referral_text` を宣言した窓口だけ、その一文を末尾に付けます。URTECT と Homesec Advisor の製品サポートは、従来の Alarm.com の案内を宣言しています。
+- 顧客が担当者との対話を明示的に希望した場合（signal `human_handoff_request`）は、全窓口共通の第1層の取次（`common-explicit-handoff`、mandatory、route は `default_escalation_route`）で取り次ぎます。この取次は、窓口の語彙にこの signal があり、窓口のルールがこの signal だけで成立する mandatory の取次を宣言していない場合に加わります。URTECT は自身の `human-handoff` を宣言しているため、従来のルール・取次先・文面のままです。
+- 有人サポートの受付時間を登録していない窓口は `[api] business_hours_registered = false` を宣言し、`[api.business_hours]` を書きません（併記すると起動しません）。この窓口の取次は、受け止め文と受付番号だけを返し、受付時間・時間外の案内・希望時間帯の伺いを出しません。希望時間帯の受付も行いません。宣言の既定値は `true` で、受付時間を登録した窓口と既存の窓口の取次は従来どおりです。Homesec Advisor は受付時間を前提にするため、未登録の宣言では起動しません。
+- ゴルフ用品の窓口は `server/config.marty.toml`、`server/data/marty/` の語彙と NG 辞書を使います。窓口に固有の取次ルールと禁止領域は持たず（`rules.json` は空）、受付時間は未登録として宣言します。意味検索（`vector_route_enabled`）はマニュアルの embeddings を投入して使う前提で有効にします。URTECT の取次ルール・禁止領域・営業時間・Jev の質問定義・案内文は引き継ぎません。窓口に固有のルールを検証するテストは、テスト用の fixture（`server/src/reply_test_harness/fixtures/`）で与えます。
+- 取扱製品の型番を文字列から決定的に検出する処理（`product_gate::extract_model_tokens`）は、URTECT の `ADC-` 形式だけを対象にします。ほかの窓口では、顧客や生成文が `ADC-` 形式の型番を書いた場合に取扱外として扱うだけで、URTECT の製品・名称を案内に加えることはありません。ほかの形式の型番は、LLM による製品の言及の抽出と、その窓口の製品マスタの登録名称との照合で扱います。
+
+### 応答 API 専用の起動（2026-12-01）
+
+`cs-support-mcp --reply-only`（環境変数 `CS_SUPPORT_REPLY_ONLY=true` でも可）は、`POST /{project_id}/api/reply` と `/livez`・`/healthz` だけを公開します。応答の生成、エージェントの応答トークンによる認可、ヘルス、監査ログは通常の起動と同じ処理です。
+
+- 管理画面（`/admin`）、管理 API、`/{project_id}/mcp`、OAuth のメタデータと認可サーバのルートは登録しません。そのため `CS_SUPPORT_PUBLIC_DOMAIN`、`CS_SUPPORT_GOOGLE_OAUTH_CLIENT_ID`、`CS_SUPPORT_GOOGLE_OAUTH_CLIENT_SECRET`、`CS_SUPPORT_OAUTH_SIGNING_KEY` を読みません。
+- 業務用（`VEGAPUNK_BEARER_TOKEN`）と照合用（`CS_SUPPORT_ACCESS_VEGAPUNK_BEARER_TOKEN`）の資格情報の要件は通常の起動と同じです。
+- `[api] enabled = false` の config、または `--stdio` との併用では起動しません。
+- 通常の起動（`--reply-only` なし）は従来どおり、上記の OAuth と公開ドメインの設定を要求します。既存の `urtect` と `homesec` は通常の起動を続けます。
 
 ## 絶対前提
 

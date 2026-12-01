@@ -2,8 +2,11 @@ use anyhow::{anyhow, Context, Result};
 use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
 use cs_support_mcp::{
-    config::AppConfig, harness::Harness, mcp::ToolService, rmcp_server::CsSupportRmcpServer,
-    vegapunk::VegapunkClient,
+    agent::{read_access_token, RuntimeClients, ACCESS_TOKEN_ENV, ACCESS_TOKEN_FILE_ENV},
+    config::AppConfig,
+    harness::Harness,
+    mcp::ToolService,
+    rmcp_server::CsSupportRmcpServer,
 };
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -25,8 +28,19 @@ struct Args {
     vegapunk_bearer_token: Option<String>,
     #[arg(long, env = "VEGAPUNK_BEARER_TOKEN_FILE")]
     vegapunk_bearer_token_file: Option<PathBuf>,
+    #[arg(long, env = ACCESS_TOKEN_ENV, hide_env_values = true)]
+    access_vegapunk_bearer_token: Option<String>,
+    #[arg(long, env = ACCESS_TOKEN_FILE_ENV)]
+    access_vegapunk_bearer_token_file: Option<PathBuf>,
     #[arg(long)]
     stdio: bool,
+    /// Serves only the reply API (`POST /{project_id}/api/reply`) and the health routes, with the
+    /// same reply handler, agent token authorization, health checks and audit log as the full
+    /// service. The admin dashboard, the admin API, MCP and the OAuth routes are not mounted, so
+    /// their settings (`CS_SUPPORT_PUBLIC_DOMAIN`, the Google OAuth client and the signing key)
+    /// are neither required nor read.
+    #[arg(long, env = "CS_SUPPORT_REPLY_ONLY")]
+    reply_only: bool,
 }
 
 #[tokio::main]
@@ -68,18 +82,27 @@ async fn main() -> Result<()> {
     // エスカレーション応答の営業時間表記の両方で使われる。設定ミスがあると hours.rs は
     // fail-closed で「常に営業時間外」に倒すため、機能はするが誤案内が出続ける事故になる。
     // 起動時点で検知して落とす。
-    if config.api.enabled {
-        validate_business_hours_config(&config.api.business_hours)?;
+    // 営業時間を登録していない窓口（`[api] business_hours_registered = false`）は時刻を案内しない
+    // ため、検証する営業時間が無い。`[api.business_hours]` を併記した config だけを拒否する。
+    config.api.validate_business_hours_declaration()?;
+    if let Some(business_hours) = config
+        .api
+        .registered_business_hours()
+        .filter(|_| config.api.enabled)
+    {
+        validate_business_hours_config(business_hours)?;
     }
+    validate_serving_mode(&config, args.stdio, args.reply_only)?;
     let bearer_token = read_bearer_token(&args)?;
-    let vegapunk = VegapunkClient::connect_lazy_with_limits(
-        &config.vegapunk_endpoint,
-        &bearer_token,
-        config.grpc_limits(),
-    )
-    .context("configure vegapunk client")?;
+    let access_token = read_access_token(
+        args.access_vegapunk_bearer_token.as_deref(),
+        args.access_vegapunk_bearer_token_file.as_deref(),
+    )?;
+    let clients = RuntimeClients::connect(&config, &bearer_token, access_token.as_deref())?;
+    let vegapunk = clients.business.clone();
     let tools = ToolService::new(vegapunk.clone());
-    let agents = cs_support_mcp::agent::AgentRegistry::new(vegapunk.clone());
+    let agents = clients.agent_registry();
+    let actor_grants = clients.actor_grants();
     let config_dir = args
         .config
         .parent()
@@ -108,6 +131,110 @@ async fn main() -> Result<()> {
 
     let bind_addr: SocketAddr = config.bind_addr.parse()?;
 
+    // 監視対象の監査ログ(Issue #62)。`/livez` `/healthz` はこれが poisoned なら 503 を
+    // 返し、下の起動処理はこれが poisoned になったら自分でプロセスを終了させる。
+    let worm_logs_for_shutdown = vec![harness.worm.clone()];
+
+    // `/{project_id}/api/reply`（design doc §3）。`require_google_auth` はここには適用しない
+    // — 認証は `api::authorize_agent`（エージェント単位のトークン照合）が単独で担う。
+    // `config.api.enabled = false`（既定）のときはルート自体を登録しない。
+    let api_state = config.api.enabled.then(|| cs_support_mcp::api::ApiState {
+        config: config.clone(),
+        harness: harness.clone(),
+        tools: tools.clone(),
+        agents,
+    });
+    let app = if args.reply_only {
+        // reply 専用モード: 応答 API とヘルスだけを公開する。管理画面・管理 API・MCP・OAuth の
+        // ルートは登録せず、それらの設定（公開ドメイン・Google OAuth・署名鍵）も読まない。
+        let api_state = api_state.context("--reply-only requires [api] enabled = true")?;
+        tracing::info!(
+            "reply-only mode: serving /{{project_id}}/api/reply and the health routes; the admin \
+             dashboard, the admin API, MCP and the OAuth routes are not mounted"
+        );
+        cs_support_mcp::api::reply_only_router(api_state, worm_logs_for_shutdown.clone())
+            .layer(TraceLayer::new_for_http())
+    } else {
+        let app = full_service_router(
+            &config,
+            &config_dir,
+            &harness,
+            &tools,
+            actor_grants,
+            worm_logs_for_shutdown.clone(),
+        )?;
+        match api_state {
+            Some(api_state) => app.merge(cs_support_mcp::api::api_router(api_state)),
+            None => app,
+        }
+    };
+
+    // 監査ログが poisoned になったときの graceful shutdown 上限（Issue #62、既定 30 秒）。
+    let poisoned_shutdown_grace_period =
+        Duration::from_secs(config.harness.poisoned_shutdown_grace_period_secs);
+
+    if let (Some(cert), Some(key)) = (&config.tls_cert_path, &config.tls_key_path) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let tls_config = RustlsConfig::from_pem_file(cert, key)
+            .await
+            .with_context(|| format!("load TLS cert={cert} key={key}"))?;
+        tracing::info!(%bind_addr, cert, key, "starting cs-support-mcp over HTTPS");
+        // Issue #62: `Handle` が無いと poisoned 検知後に graceful shutdown を発動する
+        // 手段が無い。`graceful_shutdown(Some(duration))` は axum-server 自身が
+        // 「接続終了を待ちつつ duration を超えたら強制終了する」を実装済み
+        // (design doc §3.2 の実装指定)。
+        let handle = axum_server::Handle::new();
+        tokio::spawn({
+            let handle = handle.clone();
+            let worm_logs = worm_logs_for_shutdown.clone();
+            async move {
+                cs_support_mcp::shutdown::wait_and_report_poisoned(
+                    worm_logs,
+                    poisoned_shutdown_grace_period,
+                )
+                .await;
+                handle.graceful_shutdown(Some(poisoned_shutdown_grace_period));
+            }
+        });
+        axum_server::bind_rustls(bind_addr, tls_config)
+            .handle(handle)
+            .serve(app.into_make_service())
+            .await?;
+        // ここに到達するのは poisoned 検知による graceful shutdown が完了した場合のみ
+        // (通知を受け取るまでは待ち受けを止めない。design doc §3.2)。
+        std::process::exit(cs_support_mcp::shutdown::POISONED_EXIT_CODE);
+    } else {
+        let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+        tracing::info!(%bind_addr, "starting cs-support-mcp over HTTP");
+        let worm_logs = worm_logs_for_shutdown.clone();
+        // 通知を受け取ったこの時点から grace period を計測し、超えたら強制終了する
+        // (プロセス起動時点から計測しない。design doc §3.2)。`std::process::exit` は
+        // バイナリ側に残す(design doc §2.2)。
+        let shutdown_signal = cs_support_mcp::shutdown::poisoned_shutdown_signal(
+            worm_logs,
+            poisoned_shutdown_grace_period,
+            || std::process::exit(cs_support_mcp::shutdown::POISONED_EXIT_CODE),
+        );
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal)
+            .await?;
+        // ここに到達するのは poisoned 検知による graceful shutdown が grace period 内に
+        // 完了した場合のみ。
+        std::process::exit(cs_support_mcp::shutdown::POISONED_EXIT_CODE);
+    }
+}
+
+/// Builds the routes of the full service: health, OAuth (metadata and authorization server),
+/// `/{project_id}/mcp`, the admin API and the `/admin` dashboard. The reply API is merged by the
+/// caller. Requires `CS_SUPPORT_PUBLIC_DOMAIN` and the Google OAuth client.
+fn full_service_router(
+    config: &Arc<AppConfig>,
+    config_dir: &Path,
+    harness: &Arc<Harness>,
+    tools: &ToolService,
+    actor_grants: cs_support_mcp::harness::knowledge::KnowledgeStore,
+    worm_logs: Vec<Arc<cs_support_mcp::harness::audit::WormAuditLog>>,
+) -> Result<axum::Router> {
     // health ルートは /healthz と /livez を張る。`*.run.app` エッジは /healthz を
     // 予約横取りするため、Cloud Run 上での到達可能なヘルスパスは /livez を使う
     // （詳細は cs_support_mcp::health を参照）。
@@ -140,10 +267,7 @@ async fn main() -> Result<()> {
         .iter()
         .map(|p| p.project_id.clone())
         .collect();
-    // 監視対象の監査ログ(Issue #62)。`/livez` `/healthz` はこれが poisoned なら 503 を
-    // 返し、下の起動処理はこれが poisoned になったら自分でプロセスを終了させる。
-    let worm_logs_for_shutdown = vec![harness.worm.clone()];
-    let mut app = cs_support_mcp::health::health_router(worm_logs_for_shutdown.clone())
+    let mut app = cs_support_mcp::health::health_router(worm_logs)
         .merge(cs_support_mcp::oauth::metadata::metadata_router(
             public_host.clone(),
             project_ids,
@@ -264,7 +388,7 @@ async fn main() -> Result<()> {
 
         let auth_state = cs_support_mcp::oauth::middleware::AuthState {
             verifier: verifier.clone(),
-            store: harness.store()?.clone(),
+            store: actor_grants.clone(),
             schema: project.schema.clone(),
             resource_metadata_url: format!(
                 "https://{public_host}/.well-known/oauth-protected-resource/{}/mcp",
@@ -333,78 +457,12 @@ async fn main() -> Result<()> {
     // `admin::tests::mount_admin_api_tests`（登録順の両方向・実ルート解決・SPA 非侵食を実測）
     // を参照。
     let admin_static_dir =
-        cs_support_mcp::staticui::resolve_admin_static_dir(&config_dir, &config.admin_static_dir);
+        cs_support_mcp::staticui::resolve_admin_static_dir(config_dir, &config.admin_static_dir);
     app = app.nest_service(
         "/admin",
         cs_support_mcp::staticui::admin_static_router(&admin_static_dir),
     );
-
-    // `/{project_id}/api/reply`（design doc §3）。`require_google_auth` はここには適用しない
-    // — 認証は `api::authorize_agent`（エージェント単位のトークン照合）が単独で担う。
-    // `config.api.enabled = false`（既定）のときはルート自体を登録しない。
-    if config.api.enabled {
-        let api_state = cs_support_mcp::api::ApiState {
-            config: config.clone(),
-            harness: harness.clone(),
-            tools: tools.clone(),
-            agents,
-        };
-        app = app.merge(cs_support_mcp::api::api_router(api_state));
-    }
-
-    // 監査ログが poisoned になったときの graceful shutdown 上限（Issue #62、既定 30 秒）。
-    let poisoned_shutdown_grace_period =
-        Duration::from_secs(config.harness.poisoned_shutdown_grace_period_secs);
-
-    if let (Some(cert), Some(key)) = (&config.tls_cert_path, &config.tls_key_path) {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let tls_config = RustlsConfig::from_pem_file(cert, key)
-            .await
-            .with_context(|| format!("load TLS cert={cert} key={key}"))?;
-        tracing::info!(%bind_addr, cert, key, "starting cs-support-mcp over HTTPS");
-        // Issue #62: `Handle` が無いと poisoned 検知後に graceful shutdown を発動する
-        // 手段が無い。`graceful_shutdown(Some(duration))` は axum-server 自身が
-        // 「接続終了を待ちつつ duration を超えたら強制終了する」を実装済み
-        // (design doc §3.2 の実装指定)。
-        let handle = axum_server::Handle::new();
-        tokio::spawn({
-            let handle = handle.clone();
-            let worm_logs = worm_logs_for_shutdown.clone();
-            async move {
-                cs_support_mcp::shutdown::wait_and_report_poisoned(
-                    worm_logs,
-                    poisoned_shutdown_grace_period,
-                )
-                .await;
-                handle.graceful_shutdown(Some(poisoned_shutdown_grace_period));
-            }
-        });
-        axum_server::bind_rustls(bind_addr, tls_config)
-            .handle(handle)
-            .serve(app.into_make_service())
-            .await?;
-        // ここに到達するのは poisoned 検知による graceful shutdown が完了した場合のみ
-        // (通知を受け取るまでは待ち受けを止めない。design doc §3.2)。
-        std::process::exit(cs_support_mcp::shutdown::POISONED_EXIT_CODE);
-    } else {
-        let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-        tracing::info!(%bind_addr, "starting cs-support-mcp over HTTP");
-        let worm_logs = worm_logs_for_shutdown.clone();
-        // 通知を受け取ったこの時点から grace period を計測し、超えたら強制終了する
-        // (プロセス起動時点から計測しない。design doc §3.2)。`std::process::exit` は
-        // バイナリ側に残す(design doc §2.2)。
-        let shutdown_signal = cs_support_mcp::shutdown::poisoned_shutdown_signal(
-            worm_logs,
-            poisoned_shutdown_grace_period,
-            || std::process::exit(cs_support_mcp::shutdown::POISONED_EXIT_CODE),
-        );
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal)
-            .await?;
-        // ここに到達するのは poisoned 検知による graceful shutdown が grace period 内に
-        // 完了した場合のみ。
-        std::process::exit(cs_support_mcp::shutdown::POISONED_EXIT_CODE);
-    }
+    Ok(app)
 }
 
 fn allowed_hosts() -> Vec<String> {
@@ -519,6 +577,25 @@ fn validate_business_hours_config(cfg: &cs_support_mcp::config::BusinessHoursCon
             cfg.end
         )
     })?;
+    Ok(())
+}
+
+/// Rejects serving modes that cannot serve anything they promise.
+///
+/// `--reply-only` serves nothing but the reply API, so it needs `[api] enabled = true`, and it
+/// excludes `--stdio`, which serves MCP.
+fn validate_serving_mode(config: &AppConfig, stdio: bool, reply_only: bool) -> Result<()> {
+    if !reply_only {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !stdio,
+        "--reply-only serves only the reply API and cannot be combined with --stdio (MCP)"
+    );
+    anyhow::ensure!(
+        config.api.enabled,
+        "--reply-only serves only POST /{{project_id}}/api/reply, so it requires [api] enabled = true"
+    );
     Ok(())
 }
 
@@ -680,6 +757,30 @@ mod tests {
             "CS_SUPPORT_GOOGLE_OAUTH_CLIENT_ID is required and must not be empty; \
              set it to the Google OAuth Client ID from Google Cloud Console before starting the server"
         );
+    }
+
+    // ---- validate_serving_mode ----
+
+    fn api_config(enabled: bool) -> AppConfig {
+        toml::from_str(&format!(
+            "bind_addr = \"127.0.0.1:0\"\nvegapunk_endpoint = \"http://x:6840\"\n[[projects]]\nproject_id = \"p\"\nschema = \"s\"\n[api]\nenabled = {enabled}\n"
+        ))
+        .expect("parse the test config")
+    }
+
+    #[test]
+    fn validate_serving_mode_accepts_reply_only_with_the_reply_api_and_keeps_the_full_mode() {
+        assert!(validate_serving_mode(&api_config(true), false, true).is_ok());
+        assert!(validate_serving_mode(&api_config(false), false, false).is_ok());
+        assert!(validate_serving_mode(&api_config(false), true, false).is_ok());
+    }
+
+    #[test]
+    fn validate_serving_mode_rejects_reply_only_without_the_reply_api_or_with_stdio() {
+        let err = validate_serving_mode(&api_config(false), false, true).unwrap_err();
+        assert!(err.to_string().contains("[api] enabled = true"), "{err}");
+        let err = validate_serving_mode(&api_config(true), true, true).unwrap_err();
+        assert!(err.to_string().contains("--stdio"), "{err}");
     }
 
     // ---- validate_business_hours_config（会話フロー v1.1 design doc §6） ----

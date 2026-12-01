@@ -14,6 +14,9 @@ manual_schema = "manual_v1"
 # 詳細は server/src/harness/authn.rs の Authenticator doc comment を参照）。
 
 [harness]
+# 取扱外の製品を聞かれたときの定型応答（取扱一覧の後）に付ける、この窓口の問い合わせ先の案内。
+# 窓口ごとに宣言し、未設定なら付けない（server/src/harness/product_gate.rs::build_out_of_scope_reply）。
+out_of_scope_referral_text = "その他の Alarm.com 製品につきましては、ご購入元または Alarm.com 社へお問い合わせください。"
 audit_log_path = "data/urtect/audit.jsonl"
 search_improvement_queue_path = "data/audit/search-improvement-queue.jsonl"
 signal_lexicon_path = "data/urtect/signal-lexicon.json"

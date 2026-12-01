@@ -3,9 +3,9 @@ use crate::{
     proto::graphrag::{
         create_schema_request, graph_rag_engine_client::GraphRagEngineClient, AttributeFilter,
         CreateSchemaRequest, Edge, EdgeTraversal, EmbedRequest, GetGraphSnapshotRequest,
-        GetSchemaRequest, GetStatsRequest, GetStatsResponse, ListJobsRequest, ListJobsResponse,
-        MergeRequest, Node, NodeAttribute, QueryNodesRequest, SearchDegradation, SearchExecution,
-        SearchRequest, SearchResultItem, UpdateSchemaRequest, UpsertEdgesRequest,
+        GetSchemaRequest, GetStatsRequest, GetStatsResponse, GetVectorsRequest, ListJobsRequest,
+        ListJobsResponse, MergeRequest, Node, NodeAttribute, QueryNodesRequest, SearchDegradation,
+        SearchExecution, SearchRequest, SearchResultItem, UpdateSchemaRequest, UpsertEdgesRequest,
         UpsertNodesRequest, UpsertVectorsRequest, VectorEntry,
     },
 };
@@ -622,6 +622,57 @@ impl VegapunkClient {
             .into_iter()
             .map(|n| n.node_id)
             .collect())
+    }
+
+    /// Returns the metadata of every vector stored in `schema`, read page by page with `GetVectors`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `page_size` is outside `1..=2000`, when a page cannot be read, or when
+    /// the pages end before the backend's reported `total_count`.
+    pub async fn get_vectors_paged(
+        &self,
+        schema: &str,
+        page_size: i32,
+    ) -> Result<Vec<crate::proto::graphrag::VectorRecord>> {
+        anyhow::ensure!(
+            (1..=2000).contains(&page_size),
+            "get_vectors page_size must be in 1..=2000 (got {page_size})"
+        );
+        let mut all = Vec::new();
+        let mut offset = 0i32;
+        loop {
+            let req = GetVectorsRequest {
+                schema: Some(schema.to_string()),
+                offset: Some(offset),
+                limit: Some(page_size),
+                include_vector: false,
+            };
+            let resp = self
+                .call(
+                    |mut client, request| async move {
+                        client.get_vectors(request).await.map(|r| r.into_inner())
+                    },
+                    req,
+                )
+                .await
+                .with_context(|| format!("get vectors of {schema} (offset {offset})"))?;
+            let returned = resp.records.len();
+            all.extend(resp.records);
+            if page_is_last(returned, page_size as usize) {
+                anyhow::ensure!(
+                    pagination_is_complete(all.len(), resp.total_count),
+                    "get_vectors for {schema} collected {} record(s) but backend reported \
+                     total_count={}; refusing to proceed on a truncated vector set",
+                    all.len(),
+                    resp.total_count
+                );
+                return Ok(all);
+            }
+            offset = offset
+                .checked_add(page_size)
+                .context("get_vectors offset overflowed i32")?;
+        }
     }
 
     pub async fn graph_snapshot(

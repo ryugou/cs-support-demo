@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{bail, ensure, Context, Result};
 
 use super::token::AgentToken;
-use super::{Agent, AgentKind, AgentRegistry, OwnerRole, OwnerUser};
+use super::{Agent, AgentKind, AgentRegistry, OwnerRole, OwnerUser, AGENT_TYPE};
 use crate::harness::authn::google_actor_id;
 
 const MAX_GOOGLE_SUB_LEN: usize = 255;
@@ -11,7 +11,7 @@ const MAX_DISPLAY_NAME_CHARS: usize = 100;
 
 pub(super) struct LegacyAgent {
     pub(super) project_id: &'static str,
-    schema: &'static str,
+    pub(super) schema: &'static str,
     kind: AgentKind,
     support_project_id: Option<&'static str>,
     display_name: &'static str,
@@ -68,7 +68,7 @@ pub struct NewAgent {
     pub support_project_id: Option<String>,
 }
 
-fn validate_google_sub(google_sub: &str) -> Result<()> {
+pub(super) fn validate_google_sub(google_sub: &str) -> Result<()> {
     ensure!(
         !google_sub.is_empty()
             && google_sub.len() <= MAX_GOOGLE_SUB_LEN
@@ -78,7 +78,7 @@ fn validate_google_sub(google_sub: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_display_name(display_name: &str) -> Result<()> {
+pub(super) fn validate_display_name(display_name: &str) -> Result<()> {
     ensure!(
         display_name.chars().count() <= MAX_DISPLAY_NAME_CHARS,
         "invalid display name: longer than {MAX_DISPLAY_NAME_CHARS} characters"
@@ -120,6 +120,7 @@ impl AgentRegistry {
             user_id: uuid::Uuid::new_v4().to_string(),
             google_actor_id: Some(actor_id),
             role,
+            display_name: None,
         };
         ensure!(
             self.find_owner_by("user_id", &owner.user_id)
@@ -133,11 +134,32 @@ impl AgentRegistry {
 
     /// Creates an agent with a server-issued UUID v4 project id.
     ///
+    /// When the owner already has an agent with the same display name, kind and support link,
+    /// that agent is returned unchanged, so a repeated request creates no second agent.
+    ///
     /// # Errors
-    /// Returns an error when the owner is unknown, the display name is invalid, the
-    /// advisor link is not to a CS Support agent of the same owner, or the
-    /// registry cannot be read or written.
+    /// Returns an error when the owner is unknown, the display name is invalid or already used
+    /// by another kind of agent of the owner, the advisor link is not to a CS Support agent of
+    /// the same owner, or the registry cannot be read or written.
     pub async fn create_agent(&self, new: NewAgent) -> Result<Agent> {
+        let display_name = new.display_name.trim().to_owned();
+        if let Some(existing) = self
+            .find_unique_where(
+                AGENT_TYPE,
+                &[
+                    ("owner_user_id", &new.owner_user_id),
+                    ("display_name", &display_name),
+                ],
+            )
+            .await?
+        {
+            let existing = Agent::from_node(&existing)?;
+            ensure!(
+                existing.kind == new.kind && existing.support_project_id == new.support_project_id,
+                "invalid display name: already used by another agent of the owner"
+            );
+            return Ok(existing);
+        }
         let project_id = uuid::Uuid::new_v4();
         let agent = Agent {
             project_id: project_id.to_string(),
@@ -145,7 +167,7 @@ impl AgentRegistry {
             schema: format!("agent-{project_id}"),
             kind: new.kind,
             support_project_id: new.support_project_id,
-            display_name: new.display_name.trim().to_owned(),
+            display_name,
             token_hash: None,
         };
         self.register_agent(agent).await

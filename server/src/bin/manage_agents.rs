@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use cs_support_mcp::agent::{
-    Agent, AgentKind, AgentRegistry, ExistingAgentsBootstrap, ExistingReplyKey, NewAgent,
-    OwnerRole, AGENT_SCHEMA,
+    Agent, AgentKind, AgentRegistry, BootstrapChange, ExistingAgentsBootstrap, ExistingReplyKey,
+    NewAgent, OwnerRole, OwnerUser, AGENT_SCHEMA,
 };
 use cs_support_mcp::vegapunk::{read_cli_bearer_token, VegapunkClient};
 use serde_json::json;
@@ -42,6 +42,18 @@ enum Command {
         google_sub: String,
         #[arg(long)]
         role: OwnerRole,
+    },
+    RegisterCustomer {
+        #[arg(long)]
+        user_id: String,
+        #[arg(long)]
+        display_name: String,
+    },
+    BindGoogleLogin {
+        #[arg(long)]
+        user_id: String,
+        #[arg(long)]
+        google_sub: String,
     },
     ImportLegacyAgent {
         #[arg(long)]
@@ -95,6 +107,20 @@ async fn run(client: VegapunkClient, command: Command) -> Result<serde_json::Val
         Command::RegisterOwner { google_sub, role } => {
             let owner = registry.register_owner(&google_sub, role).await?;
             Ok(json!({ "user_id": owner.user_id, "role": owner.role.as_str() }))
+        }
+        Command::RegisterCustomer {
+            user_id,
+            display_name,
+        } => {
+            let (owner, change) = registry.register_customer(&user_id, &display_name).await?;
+            Ok(owner_summary(&owner, change))
+        }
+        Command::BindGoogleLogin {
+            user_id,
+            google_sub,
+        } => {
+            let (owner, change) = registry.bind_google_login(&user_id, &google_sub).await?;
+            Ok(owner_summary(&owner, change))
         }
         Command::ImportLegacyAgent { project_id } => Ok(agent_summary(
             &registry.import_legacy_agent(&project_id).await?,
@@ -161,6 +187,16 @@ fn bootstrap_summary(bootstrap: &ExistingAgentsBootstrap) -> serde_json::Value {
             "change": bootstrap.operator_change.as_str(),
         },
         "agents": agents,
+    })
+}
+
+fn owner_summary(owner: &OwnerUser, change: BootstrapChange) -> serde_json::Value {
+    json!({
+        "user_id": owner.user_id,
+        "role": owner.role.as_str(),
+        "display_name": owner.display_name,
+        "google_login_bound": owner.google_actor_id.is_some(),
+        "change": change.as_str(),
     })
 }
 

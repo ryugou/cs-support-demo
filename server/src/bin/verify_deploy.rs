@@ -1168,6 +1168,7 @@ mod tests {
             schema: schema.to_string(),
             bearer_token: None,
             manual_schema: ManualSchemaKind::ManualV1,
+            project_id_env: None,
         }
     }
 

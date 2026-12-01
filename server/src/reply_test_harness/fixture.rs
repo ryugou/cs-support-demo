@@ -133,8 +133,14 @@ impl Fixture {
         self
     }
 
-    pub(crate) fn bundled_rules(mut self) -> Self {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/urtect/rules.json");
+    pub(crate) fn bundled_rules(self) -> Self {
+        self.rules_file("data/urtect/rules.json")
+    }
+
+    /// Seeds the escalation rules and prohibited domains of a bundled rules file, given relative
+    /// to the crate root, as `ingest_rules` stores them.
+    pub(crate) fn rules_file(mut self, relative_path: &str) -> Self {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative_path);
         let body = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read bundled rules {path:?}: {e}"));
         let rules: BundledRules = serde_json::from_str(&body)

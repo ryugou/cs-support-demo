@@ -389,6 +389,44 @@ pub fn known_resolution_candidates<'a>(
     candidates
 }
 
+/// Signal for a customer's explicit request to talk to a person. Every window that carries it in
+/// its lexicon hands such a request off through [`with_common_explicit_handoff`].
+pub const EXPLICIT_HANDOFF_SIGNAL: &str = "human_handoff_request";
+
+/// Rule id of the common handoff added by [`with_common_explicit_handoff`].
+pub const COMMON_EXPLICIT_HANDOFF_RULE_ID: &str = "common-explicit-handoff";
+
+/// Adds the common mandatory handoff for an explicit request to talk to a person.
+///
+/// The request is an intent shared by every window, not a window rule: a window that leaves its
+/// rules empty still hands it off instead of asking for a product it does not need. The rule is
+/// added only when the window's vocabulary has [`EXPLICIT_HANDOFF_SIGNAL`] (`knows_signal`), and
+/// not when the window's own rules already hand that signal off alone, so a window that declares
+/// its own handoff (URTECT's `human-handoff`) keeps its rule, route and customer text unchanged.
+pub fn with_common_explicit_handoff(
+    mut rules: Vec<EscalationRule>,
+    knows_signal: impl Fn(&str) -> bool,
+    default_route: &str,
+) -> Vec<EscalationRule> {
+    let condition: SignalSet =
+        std::iter::once(crate::harness::signal::Signal::new(EXPLICIT_HANDOFF_SIGNAL)).collect();
+    let declared = rules
+        .iter()
+        .any(|rule| rule.binding == Binding::Mandatory && rule_matches(rule, &condition));
+    if knows_signal(EXPLICIT_HANDOFF_SIGNAL) && !declared {
+        rules.push(EscalationRule {
+            id: COMMON_EXPLICIT_HANDOFF_RULE_ID.to_string(),
+            condition,
+            route: default_route.to_string(),
+            owner: None,
+            binding: Binding::Mandatory,
+            hearing: None,
+            customer_ack: None,
+        });
+    }
+    rules
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -942,5 +980,60 @@ mod tests {
             .map(|k| k.id.as_str())
             .collect();
         assert_eq!(ids, vec!["sub"]);
+    }
+
+    // --- 共通の明示取次 ---
+
+    fn mandatory_rule(id: &str, condition: &[&str]) -> EscalationRule {
+        EscalationRule {
+            id: id.to_string(),
+            condition: signals(condition),
+            route: "window_desk".to_string(),
+            owner: None,
+            binding: Binding::Mandatory,
+            hearing: None,
+            customer_ack: Some("窓口の受け止め文".to_string()),
+        }
+    }
+
+    #[test]
+    fn a_window_without_rules_hands_off_an_explicit_request_through_the_common_rule() {
+        let rules = with_common_explicit_handoff(Vec::new(), |_| true, "support_desk");
+        let matched = match_layer1(&rules, &signals(&[EXPLICIT_HANDOFF_SIGNAL]))
+            .expect("an explicit request is handed off");
+        assert_eq!(matched.id, COMMON_EXPLICIT_HANDOFF_RULE_ID);
+        assert_eq!(matched.route, "support_desk");
+        assert_eq!(matched.binding, Binding::Mandatory);
+        assert!(matched.customer_ack.is_none() && matched.hearing.is_none());
+        assert!(
+            match_layer1(&rules, &signals(&["price_question"])).is_none(),
+            "the common rule hands off only the explicit request"
+        );
+    }
+
+    #[test]
+    fn a_window_that_declares_its_own_handoff_keeps_it_unchanged() {
+        let own = vec![mandatory_rule("human-handoff", &[EXPLICIT_HANDOFF_SIGNAL])];
+        let rules = with_common_explicit_handoff(own, |_| true, "support_desk");
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        let matched = match_layer1(&rules, &signals(&[EXPLICIT_HANDOFF_SIGNAL])).unwrap();
+        assert_eq!(matched.id, "human-handoff");
+        assert_eq!(matched.route, "window_desk");
+    }
+
+    #[test]
+    fn the_common_rule_is_added_beside_a_narrower_window_rule_and_needs_the_signal() {
+        let narrower = vec![mandatory_rule(
+            "warranty-handoff",
+            &[EXPLICIT_HANDOFF_SIGNAL, "warranty_hardware_failure"],
+        )];
+        let rules = with_common_explicit_handoff(narrower.clone(), |_| true, "support_desk");
+        assert_eq!(rules.len(), 2, "{rules:?}");
+        let without_signal = with_common_explicit_handoff(narrower, |_| false, "support_desk");
+        assert_eq!(
+            without_signal.len(),
+            1,
+            "a vocabulary without the signal gets no rule it could never match"
+        );
     }
 }

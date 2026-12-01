@@ -3,7 +3,9 @@ use serde_json::json;
 
 use super::fake_vegapunk::GraphStore;
 use super::llm_stub::LlmKind;
+use super::temp_dir::TempDir;
 use super::{Fixture, ReplyHarness, PROJECT_ID};
+use crate::agent::AGENT_SCHEMA;
 
 const OTHER_PROJECT: &str = "tenant-b";
 
@@ -74,4 +76,58 @@ async fn another_agents_token_is_rejected_before_any_case_is_read_or_written() {
             assert!(h.store().nodes_of_type(schema, "support_case").is_empty());
         }
     }
+}
+
+fn credentials_since(store: &GraphStore, start: usize) -> Vec<(String, String)> {
+    store.query_credentials().split_off(start)
+}
+
+#[tokio::test]
+async fn a_new_agents_service_checks_reply_tokens_only_with_the_access_credential() {
+    let other = Fixture::for_schema(OTHER_PROJECT).bundled_rules();
+    let mut h = ReplyHarness::start_with_other_projects(fixture(), vec![other]).await;
+    for (access_token, expected) in [
+        (None, crate::agent::ACCESS_TOKEN_ENV),
+        (Some(""), "business credential of a new agent"),
+    ] {
+        let err = h
+            .serve_with_runtime_clients(access_token)
+            .expect_err("a new agent's service never shares the business credential");
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+    }
+    h.serve_with_runtime_clients(Some("access-credential"))
+        .expect("a separate access credential is accepted");
+    h.llm().respond_classify(&["sd_not_recognized"], true);
+    h.llm()
+        .respond_text(LlmKind::Reply, "SDカードを抜き差ししてください。");
+
+    let before = h.store().query_credentials().len();
+    let auth = format!("Bearer {}", h.token(PROJECT_ID));
+    let message = json!({"message": "ADC-V724でSDカードが認識されません"});
+    let (status, body) = h.post_reply_with(PROJECT_ID, &auth, message).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let used = credentials_since(h.store(), before);
+    assert!(used.iter().any(|(schema, _)| schema == AGENT_SCHEMA));
+    for (schema, credential) in &used {
+        let expected = if schema == AGENT_SCHEMA {
+            "Bearer access-credential"
+        } else {
+            "Bearer "
+        };
+        assert_eq!(credential, expected, "{schema}");
+    }
+
+    let auth = format!("Bearer {}", h.token(OTHER_PROJECT));
+    let message = json!({"message": "ADC-V724でSDカードが認識されません"});
+    let (status, body) = h.post_reply_with(PROJECT_ID, &auth, message).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let dir = TempDir::new();
+    let err = h
+        .api_state()
+        .agents
+        .issue_token_to_file(PROJECT_ID, &dir.path().join("token"))
+        .await
+        .expect_err("the running service never writes the agent registry");
+    assert!(format!("{err:#}").contains("read-only"), "{err:#}");
 }

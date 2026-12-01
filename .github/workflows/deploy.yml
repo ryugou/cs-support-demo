@@ -166,6 +166,12 @@ jobs:
               --image "${{ steps.image.outputs.tag }}"
           done
 
+      - name: Deploy reply-only agent services
+        env:
+          REPLY_AGENTS: ${{ vars.REPLY_AGENTS || '[]' }}
+          DEPLOY_IMAGE: ${{ steps.image.outputs.tag }}
+        run: python3 deploy/cloudrun/reply_services.py
+
   auto-ingest:
     # 既知の制約: この job は build-deploy（service デプロイ）の "後" に走る。
     # schema/** に属性を加算した変更では、新コードが本番へ出てからスキーマ登録が
