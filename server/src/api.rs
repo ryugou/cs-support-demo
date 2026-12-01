@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 /// リクエストボディ（design doc §2、`end_user_id` は 2026-08-16 admin dashboard design doc §3
 /// の加算フィールド）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ReplyRequest {
     pub message: String,
     #[serde(default)]
@@ -51,13 +51,13 @@ pub struct ReplyRequest {
 }
 
 /// `history` 1 要素。時系列昇順（古い→新しい）で渡される想定（design doc §2）。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HistoryEntry {
     pub role: HistoryRole,
     pub text: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryRole {
     Customer,
@@ -163,7 +163,7 @@ pub fn validate(req: &ReplyRequest) -> Result<(), String> {
 ///
 /// `oauth::middleware::parse_bearer` と同じ規律（RFC 9110: auth-scheme は
 /// case-insensitive、スキームとトークンの間は space/tab、トークン末尾の OWS も trim）。
-fn extract_bearer_token(header_value: &str) -> Option<&str> {
+pub(crate) fn extract_bearer_token(header_value: &str) -> Option<&str> {
     let idx = header_value.find([' ', '\t'])?;
     let (scheme, rest) = header_value.split_at(idx);
     if !scheme.eq_ignore_ascii_case("bearer") {

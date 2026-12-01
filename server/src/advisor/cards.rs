@@ -38,7 +38,7 @@ pub enum CardButton {
 /// `Serialize` を derive する(Task 6): フィールド名は design doc §3.3 の JSON 例
 /// (`material_key` / `title` / `description` / `image_url` / `buttons`)と完全一致している
 /// ため `#[serde(rename = ...)]` は不要。
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProductCard {
     pub material_key: String,
     pub title: String,

@@ -15,6 +15,8 @@ pub mod model;
 pub mod oauth;
 pub mod project;
 pub mod proto;
+/// Authenticated public HTTP access to the registered agents' reply APIs.
+pub mod public_api;
 #[cfg(test)]
 pub(crate) mod reply_test_harness;
 pub mod resolve;
