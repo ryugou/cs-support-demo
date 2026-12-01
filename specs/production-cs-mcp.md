@@ -65,7 +65,7 @@ CS Support と Homesec Advisor は vegapunk API 経由で業務データを読�
 
 既存の `urtect` と `homesec` の二件に限り、当面は両者で vegapunk 接続用トークンを共用します。新規エージェントを追加するときは、その主スキーマを既存二件の共用トークンからも操作できないことを確認します。LINE・Web から使う応答 API トークンは、既存二件を含めてエージェント単位で発行します。
 
-本番の Cloud Run リビジョン `cs-support-mcp-00072-q9q` と `homesec-advisor-00042-6w6` は、どちらも `VEGAPUNK_BEARER_TOKEN` に同じ Secret `vegapunk-bearer-token` の `latest` を指定しています。この設定から、トークンに許可されているスキーマは特定できません。現行の Homesec Advisor は製品サポート連携でも同じ vegapunk クライアントを使うため、この経路は連携先の `urtect` に対する権限を必要とします。
+本番の `cs-support-mcp` と `homesec-advisor` は `legacy-cs-vegapunk-business` で `urtect` と `homesec` にアクセスします。Homesec Advisor は製品サポートの連携先である `urtect` をこの接続で読みます。両サービスは権限の照合に別の読み取り専用トークンを使います。スキーマの登録や初期設定に必要な管理権限は運用ジョブに与えます。
 
 ### 利用規約が整った後の引き渡しと招待
 
@@ -103,7 +103,7 @@ CS Support と Homesec Advisor は vegapunk API 経由で業務データを読�
 
 初版で残す事項は次のとおりです。
 
-- 既存の `urtect` と `homesec` の vegapunk 接続用トークンと、両者の照合用接続は後続作業で分けます。移行時は Homesec Advisor の製品サポート連携が継続できることを確認します。
+- 既存の `urtect` と `homesec` の業務用トークンを窓口ごとに分ける作業は後続です。移行時は Homesec Advisor の製品サポート連携が継続できることを確認します。
 - 提供する `project_id` と schema の対応は、各サービスの config `[[projects]]` にも残ります。`cs-support-agents` と config の不一致は 503 で検出します。MCP・管理 API・応答 API の提供先を DB から読む移行は後段で行います。新規エージェントを提供するには、config への追加とデプロイが必要です。
 - vegapunk に条件付き書き込みが無いため、所有ユーザの `google_actor_id` の一意性、運用者の唯一性、事前登録した表示名と、同じ所有者・表示名のエージェントの一意性は、書き込み前の照会で確認します。初版の所有ユーザ登録とエージェント作成は一人の運用者が順に実行します。
 - 所有者の変更（引き渡し）、トークンの失効だけを行う操作、登録した所有ユーザとエージェントの一覧表示、管理画面からの再発行、公開サインアップ、Web 連携は未実装です。
@@ -116,6 +116,8 @@ CS Support と Homesec Advisor は vegapunk API 経由で業務データを読�
 | --- | --- |
 | 主スキーマ | 製品（`Product`）、社名（`Company`）、マニュアル（`Manual` / `ManualSection`）、承認済みの回答、取次ルール（`EscalationRule`）、禁止領域（`ProhibitedDomain`） |
 | サービスの config | `[[projects]]`、signal 語彙と NG 辞書のパス、有人サポートの受付時間（`[api.business_hours]`、または未登録を示す `[api] business_hours_registered = false`）、取扱外の製品を聞かれたときの問い合わせ先の案内（`[harness] out_of_scope_referral_text`）、Jev の利用、監査ログの保存先 |
+
+公式サイトの商品一覧を取り込むときは、掲載 URL を文書の出典として保存し、販売名・表示価格などの商品欄を商品ごとの節にします。`ingest_site_pages` はページと各節の `product_models` を読み、該当する商品の `Product` に `DESCRIBES` で節を結びます。同じ一覧に載る別の商品に、その節の価格を関連付けることを防ぎます。
 
 - 新規エージェントの config は `project_id` を書かず、`[[projects]] project_id_env` に、サーバが発行した `project_id` を入れる環境変数名を書きます。起動時にその値が UUID v4 であることを確認し、主スキーマを `agent-<project_id>` とします。値が無い場合、UUID v4 でない場合、`project_id_env` と `project_id`・`schema` を併記した場合は起動しません。
 - 取扱外の製品への定型応答は、その窓口の取扱製品の一覧で終わります。`out_of_scope_referral_text` を宣言した窓口だけ、その一文を末尾に付けます。URTECT と Homesec Advisor の製品サポートは、従来の Alarm.com の案内を宣言しています。

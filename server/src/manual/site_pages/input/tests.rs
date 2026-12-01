@@ -74,6 +74,17 @@ fn rejects_an_empty_corpus() {
 }
 
 #[test]
+fn rejects_invalid_section_product_models() {
+    for models in [r#"[" A"]"#, r#"["A","A"]"#, "null"] {
+        let jsonl = line("https://example.com/list", "").replace(
+            r#""text":"本文""#,
+            &format!(r#""text":"本文","product_models":{models}"#),
+        );
+        assert!(parse_pages(&jsonl).is_err(), "{jsonl}");
+    }
+}
+
+#[test]
 fn accepts_an_empty_heading_and_region_tags() {
     let jsonl = line("https://example.com/a", "")
         .replace("\"概要\"", "\"\"")

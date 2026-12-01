@@ -87,6 +87,14 @@ fn plan_page(schema: &str, page: &SitePage) -> Result<PlannedPage> {
         };
         let chunks = split_text(&section.text, MAX_CHUNK_CHARS);
         let chunk_count = chunks.len();
+        let product_models: Vec<_> = page
+            .product_models
+            .iter()
+            .chain(&section.product_models)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect();
         for (chunk_index, body) in chunks.into_iter().enumerate() {
             let order = i32::try_from(sections.len()).context("page has too many chunks")?;
             let breadcrumb = match chunk_count {
@@ -106,7 +114,7 @@ fn plan_page(schema: &str, page: &SitePage) -> Result<PlannedPage> {
                 section_no: None,
                 order,
                 parent_slug: None,
-                product_models: page.product_models.clone(),
+                product_models: product_models.clone(),
                 signal_values: Vec::new(),
                 body_original: None,
                 original_hash: None,
