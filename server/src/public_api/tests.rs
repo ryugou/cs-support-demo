@@ -122,7 +122,7 @@ impl TestApi {
 }
 
 #[derive(Clone, Default)]
-struct Counter(Arc<Mutex<(u64, Vec<u8>)>>);
+pub(super) struct Counter(Arc<Mutex<(u64, Vec<u8>)>>);
 
 impl Respond for Counter {
     fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
@@ -426,5 +426,34 @@ async fn browser_origins_and_duplicate_credentials_are_rejected_before_registry_
             }
         );
         assert_eq!(before, api.harness.store().query_credentials().len());
+    }
+}
+
+#[tokio::test]
+async fn chat_theme_is_scoped_by_the_same_agent_token_as_replies() {
+    let api = TestApi::new().await;
+    for (agent, token, status) in [
+        ("urtect", Some(api.harness.token("urtect")), 200),
+        ("homesec", Some(api.harness.token("urtect")), 403),
+        ("urtect", None, 401),
+    ] {
+        let mut request = Request::get(format!("/v1/projects/{agent}/chat-theme"));
+        if let Some(key) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let response = api
+            .app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if status == 200 {
+            let bytes = to_bytes(response.into_body(), BODY_LIMIT).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value.as_object().unwrap().len(), 3);
+            assert!(value["title"].is_string());
+            assert!(value.get("token_hash").is_none());
+        }
     }
 }

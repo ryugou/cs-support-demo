@@ -20,4 +20,11 @@ nodes:
       support_project_id: { type: string }
       token_hash: { type: string }
 
+  ChatTheme:
+    attributes:
+      project_id: { type: string, required: true }
+      title: { type: string, required: true }
+      accent_color: { type: string, required: true }
+      logo_url: { type: string }
+
 edges: {}

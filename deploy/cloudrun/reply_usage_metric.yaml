@@ -1,0 +1,17 @@
+name: agent_reply_accepted
+description: Agent messages accepted for dispatch by the public chat, LINE adapter or public reply API.
+filter: 'resource.type="cloud_run_revision" AND jsonPayload.event="reply_accepted" AND (jsonPayload.channel="ui" OR jsonPayload.channel="line" OR jsonPayload.channel="api")'
+metricDescriptor:
+  metricKind: DELTA
+  valueType: INT64
+  unit: "1"
+  labels:
+    - key: project_id
+      valueType: STRING
+      description: Registered agent project ID
+    - key: channel
+      valueType: STRING
+      description: Entry point that accepted the message
+labelExtractors:
+  project_id: EXTRACT(jsonPayload.project_id)
+  channel: EXTRACT(jsonPayload.channel)

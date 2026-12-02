@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use cs_support_mcp::agent::{
-    Agent, AgentKind, AgentRegistry, BootstrapChange, ExistingAgentsBootstrap, ExistingReplyKey,
-    NewAgent, OwnerRole, OwnerUser, AGENT_SCHEMA,
+    Agent, AgentKind, AgentRegistry, BootstrapChange, ChatTheme, ExistingAgentsBootstrap,
+    ExistingReplyKey, NewAgent, OwnerRole, OwnerUser, AGENT_SCHEMA,
 };
 use cs_support_mcp::vegapunk::{read_cli_bearer_token, VegapunkClient};
 use serde_json::json;
@@ -29,6 +29,16 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    SetChatTheme {
+        #[arg(long)]
+        project_id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        accent_color: String,
+        #[arg(long)]
+        logo_url: Option<String>,
+    },
     RegisterSchema {
         #[arg(long, default_value = DEFAULT_SCHEMA_FILE)]
         schema_file: PathBuf,
@@ -91,6 +101,16 @@ async fn main() -> Result<()> {
 async fn run(client: VegapunkClient, command: Command) -> Result<serde_json::Value> {
     let registry = AgentRegistry::new(client.clone());
     match command {
+        Command::SetChatTheme {
+            project_id,
+            title,
+            accent_color,
+            logo_url,
+        } => {
+            let theme = ChatTheme::new(title, accent_color, logo_url)?;
+            registry.set_chat_theme(&project_id, &theme).await?;
+            Ok(json!({"project_id":project_id,"theme":theme}))
+        }
         Command::RegisterSchema { schema_file } => {
             register_schema(&client, &schema_file).await?;
             Ok(json!({ "schema": AGENT_SCHEMA }))

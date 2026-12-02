@@ -4,12 +4,14 @@ use axum::http::{header, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    cloud::{bounded, Cloud},
+    cloud::Cloud,
     conversation::{Turn, CONTINUATION_LIFETIME},
     Problem,
 };
+use crate::cloud_run::read_bounded;
 
 const PER_MINUTE: u32 = 12;
+const PER_VISITOR_MINUTE: u32 = 5;
 const PER_DAY: u32 = 300;
 const SECONDS_PER_MINUTE: i64 = 60;
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -24,10 +26,12 @@ struct Usage {
     minute_count: u32,
     day_count: u32,
     accepted: HashMap<String, i64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    visitors: HashMap<String, u32>,
 }
 
 impl Usage {
-    fn reserve(&mut self, turn: &Turn, now: i64) -> Result<(), Problem> {
+    fn reserve(&mut self, turn: &Turn, now: i64, visitor: Option<&str>) -> Result<(), Problem> {
         let minute = now.div_euclid(SECONDS_PER_MINUTE);
         let day = now.div_euclid(SECONDS_PER_DAY);
         if self.minute > minute || self.day > day {
@@ -53,6 +57,7 @@ impl Usage {
         if self.minute != minute {
             self.minute = minute;
             self.minute_count = 0;
+            self.visitors.clear();
         }
         for (used, limit, period) in [
             (self.day_count, PER_DAY, SECONDS_PER_DAY),
@@ -65,6 +70,15 @@ impl Usage {
         let until = now
             .checked_add(CONTINUATION_LIFETIME)
             .ok_or_else(|| Problem::unavailable("clock"))?;
+        if let Some(visitor) = visitor {
+            let used = self.visitors.entry(visitor.to_owned()).or_default();
+            if *used >= PER_VISITOR_MINUTE {
+                return Err(Problem::limited(
+                    (SECONDS_PER_MINUTE - now.rem_euclid(SECONDS_PER_MINUTE)) as u64,
+                ));
+            }
+            *used += 1;
+        }
         for key in std::iter::once(&turn.request).chain(turn.previous.iter()) {
             self.accepted.insert(key.clone(), until);
         }
@@ -80,11 +94,13 @@ impl Cloud {
         project: &str,
         turn: &Turn,
         now: i64,
+        visitor: Option<&str>,
     ) -> Result<(), Problem> {
         let token = self.access().await?;
+        let prefix = if visitor.is_some() { "ui/" } else { "" };
         let url = self
             .storage
-            .join(&format!("{project}.json"))
+            .join(&format!("{prefix}{project}.json"))
             .map_err(|_| Problem::unavailable("quota"))?;
         for _ in 0..MAX_ATTEMPTS {
             let response = self
@@ -105,7 +121,9 @@ impl Cloud {
                         .and_then(|v| v.parse::<u64>().ok())
                         .filter(|v| *v > 0)
                         .ok_or_else(|| Problem::unavailable("quota"))?;
-                    let bytes = bounded(response, COUNTER_BYTES, "quota").await?;
+                    let bytes = read_bounded(response, COUNTER_BYTES)
+                        .await
+                        .map_err(|_| Problem::unavailable("quota"))?;
                     (
                         serde_json::from_slice(&bytes)
                             .map_err(|_| Problem::unavailable("quota"))?,
@@ -115,7 +133,7 @@ impl Cloud {
                 StatusCode::TOO_MANY_REQUESTS => return Err(Problem::limited(1)),
                 _ => return Err(Problem::unavailable("quota")),
             };
-            usage.reserve(turn, now)?;
+            usage.reserve(turn, now, visitor)?;
             let updated = self
                 .client
                 .put(url.clone())

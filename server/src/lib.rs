@@ -2,6 +2,8 @@ pub mod admin;
 pub mod advisor;
 pub mod agent;
 pub mod api;
+/// Authenticated calls to private Cloud Run reply services.
+pub mod cloud_run;
 pub mod config;
 pub mod corpus;
 pub mod harness;
@@ -26,4 +28,6 @@ pub mod staticui;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod translate;
+/// Counts customer messages at their trusted entry points.
+pub mod usage;
 pub mod vegapunk;
