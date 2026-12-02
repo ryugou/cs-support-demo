@@ -1,0 +1,55 @@
+:root {
+  color-scheme: light;
+  --accent: #315c54;
+  --ink: #1c2728;
+  --soft: color-mix(in srgb, var(--accent) 7%, white);
+  --text-accent: color-mix(in srgb, var(--accent) 38%, #101719);
+  --line: #d9e1df;
+  font: 16px/1.65 "Hiragino Sans", "Yu Gothic", system-ui, sans-serif;
+  color: var(--ink);
+  background: #fafbf9;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100dvh; display: flex; flex-direction: column; }
+header { background: white; border-top: 3px solid var(--accent); border-bottom: 1px solid var(--line); }
+.bar { max-width: 990px; padding: 14px 28px; margin: auto; display: flex; align-items: center; gap: 12px; }
+.mark { width: 38px; height: 38px; flex: none; position: relative; display: grid; place-content: center; border-radius: 11px; background: var(--soft); color: var(--text-accent); }
+.glyph { display: block; border: 2px solid currentColor; width: 21px; height: 16px; border-radius: 7px 7px 7px 2px; line-height: 9px; font-size: 0; }
+.glyph::after { content: ""; display: block; width: 8px; height: 2px; margin: 5px auto; background: currentColor; }
+.mark img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; border-radius: 6px; background: white; }
+#brand { font-weight: 700; overflow-wrap: anywhere; }
+button, textarea, a { font: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+button:focus-visible, a:focus-visible, textarea:focus-visible { outline: 3px solid var(--text-accent); outline-offset: 3px; }
+#reset { margin-left: auto; white-space: nowrap; background: none; color: var(--text-accent); border: 0; padding: 9px; font-size: .85rem; }
+main, .composer { width: min(100%, 790px); padding: 0 24px; margin: 0 auto; }
+main { flex: 1; }
+#welcome { padding: clamp(42px, 11vh, 122px) 0 28px; }
+h1 { font-family: "Hiragino Mincho ProN", "Yu Mincho", serif; font-size: clamp(2.25rem, 6vw, 3.8rem); line-height: 1.28; letter-spacing: -.045em; font-weight: 600; margin: 0; }
+#welcome p { margin: 22px 0; color: #43504f; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.actions button, .actions a, .action { border: 1px solid var(--line); background: white; border-radius: 8px; color: var(--text-accent); padding: 8px 13px; font-size: .87rem; text-decoration: none; }
+.actions button:hover:enabled, .actions a:hover, .action:hover { background: var(--soft); border-color: var(--accent); }
+#thread { padding: 24px 0 12px; }
+.turn { margin: 0 0 22px; display: flex; flex-direction: column; align-items: flex-start; }
+.turn.user { align-items: flex-end; }
+.speaker { font-size: .76rem; color: #526260; margin-bottom: 5px; }
+.bubble { margin: 0; max-width: 95%; padding: 13px 17px; border: 1px solid var(--line); border-radius: 3px 16px 16px; background: white; white-space: pre-wrap; overflow-wrap: anywhere; }
+.user .bubble { background: var(--soft); border-color: transparent; border-radius: 16px 3px 16px 16px; }
+.turn .actions, .card { margin-top: 10px; }
+.card { max-width: 100%; border-left: 3px solid var(--accent); padding: 4px 12px; overflow-wrap: anywhere; }
+.card p { margin: 3px 0; }
+footer { position: sticky; bottom: 0; padding: 6px 0 max(14px, env(safe-area-inset-bottom)); background: #fafbf9; }
+#status { margin: 0 0 5px; font-size: .87rem; color: var(--text-accent); }
+#retry { margin: 0 0 8px; }
+form { background: white; border: 1px solid #aab8b5; border-radius: 14px; padding: 10px; display: flex; gap: 7px; align-items: flex-end; box-shadow: 0 3px 16px #203c3209; }
+form:focus-within { border-color: var(--text-accent); }
+textarea { flex: 1; border: none; min-width: 0; padding: 4px 6px; max-height: 18vh; resize: vertical; color: var(--ink); background: white; line-height: 1.5; }
+textarea:focus-visible { outline-offset: -2px; }
+#send { border: 0; border-radius: 9px; color: white; background: var(--text-accent); padding: 10px 12px; white-space: nowrap; }
+#send:disabled { opacity: .56; }
+small { margin-top: 5px; display: block; color: #596361; font-size: .72rem; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+@media (max-width: 550px) { main, .composer { padding-inline: 15px; } .bar { padding: 10px 15px; } #welcome { padding-top: 44px; } .bubble { max-width: 97%; } }

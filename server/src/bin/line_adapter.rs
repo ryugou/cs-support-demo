@@ -18,6 +18,9 @@
 //! service, design doc §7）なので、リクエスト/レスポンスの型は `cs_support_mcp::api` の
 //! 型を再利用せず、このファイル内に自己完結させる（Rust の型でプロセス境界をまたがせない）。
 
+#[path = "line_adapter/answer_api.rs"]
+mod answer_api;
+
 use anyhow::{Context, Result};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -302,7 +305,7 @@ fn apply_customer_turn(
         // 代入後に読むと常に「代入されなかった」ことしか分からず意味が無い。
         let kept_previous_case_id = session.case_id.is_some();
         tracing::warn!(
-            user_id,
+            visitor = %hash_line_user_id(user_id),
             case_id_chars,
             max_chars = MAX_CASE_ID_CHARS,
             kept_previous_case_id,
@@ -357,7 +360,7 @@ fn push_history_entry(session: &mut Session, user_id: &str, role: Role, text: St
     let text = truncate_history_text(user_id, role_label, text);
     if text.trim().is_empty() {
         tracing::warn!(
-            user_id,
+            visitor = %hash_line_user_id(user_id),
             role = role_label,
             "line webhook: text is empty after trimming; not storing it in history (an empty \
              history entry would make every subsequent /api/reply request from this user fail \
@@ -376,7 +379,7 @@ fn truncate_history_text(user_id: &str, role: &'static str, text: String) -> Str
         return text;
     }
     tracing::warn!(
-        user_id,
+        visitor = %hash_line_user_id(user_id),
         role,
         original_chars,
         max_chars = MAX_HISTORY_TEXT_CHARS,
@@ -1520,20 +1523,8 @@ fn build_flex_message(cards: &[CardPayload]) -> Option<serde_json::Value> {
     }))
 }
 
-/// ログに出す reply_token の先頭文字数（Stage 2 レビュー指摘）。
-const REPLY_TOKEN_LOG_PREFIX_CHARS: usize = 8;
-
-/// `send_line_reply` 失敗時のエラーコンテキストへ reply_token を載せる際のフォーマット。
-///
-/// 以前は reply_token をログへ全文含めていた（「秘匿値ではないので出してよい」という判断）が、
-/// 返信対象を一意に特定できる値を必要以上に全文ログへ残さない方針に変更する（今回のレビュー
-/// 指摘採用）。先頭 [`REPLY_TOKEN_LOG_PREFIX_CHARS`] 文字と、`chars().count()` による全体の
-/// 長さだけを残せば、運用者は「同じイベントか別イベントか」の判別や webhook payload との
-/// 突き合わせに十分な情報を得られる。
 fn reply_token_log_fragment(reply_token: &str) -> String {
-    let prefix = truncate_chars(reply_token, REPLY_TOKEN_LOG_PREFIX_CHARS);
-    let len = reply_token.chars().count();
-    format!("reply_token_prefix={prefix} reply_token_len={len}")
+    format!("reply_receipt={:x}", Sha256::digest(reply_token.as_bytes()))
 }
 
 /// LINE Reply API の本番 URL。テスト（item 5: LINE 返信失敗時にセッションが更新されない
@@ -1550,7 +1541,8 @@ const DEFAULT_LINE_LOADING_API_URL: &str = "https://api.line.me/v2/bot/chat/load
 struct AppStateInner {
     channel_secret: String,
     channel_access_token: String,
-    answer_api_url: String,
+    answer_api: answer_api::AnswerApi,
+    usage_project: Option<String>,
     answer_api_key: String,
     fallback_text: String,
     nontext_text: String,
@@ -1680,9 +1672,6 @@ async fn handle_event(state: &AppState, event: &WebhookEvent) -> Result<()> {
             // 存在しない。
             send_line_reply(state, &reply_token, &state.nontext_text, None, None)
                 .await
-                // F2 / Stage 2 レビュー指摘: reply_token は全文ではなく先頭 8 文字+長さのみ
-                // ログへ残す（返信対象を一意に特定できる値を必要以上に全文残さない方針へ変更。
-                // reply_token_log_fragment のコメント参照）。
                 .with_context(|| {
                     format!(
                         "send line reply (non-text) {}",
@@ -1709,7 +1698,8 @@ async fn handle_event(state: &AppState, event: &WebhookEvent) -> Result<()> {
             let case_id = session.case_id.clone();
             let history = session.history.clone();
 
-            let api_response = call_answer_api(state, &user_id, &text, case_id, &history).await;
+            let api_response =
+                call_answer_api(state, &user_id, &text, case_id, &history, &reply_token).await;
             let (reply_text, update) =
                 assemble_reply(api_response.as_ref(), &text, &state.fallback_text);
             // design doc §3.3: advisor 経路の 200 応答にのみ乗る加算フィールド。CS 経路は
@@ -1745,14 +1735,8 @@ async fn handle_event(state: &AppState, event: &WebhookEvent) -> Result<()> {
             let reply_result =
                 send_line_reply(state, &reply_token, &reply_text, cards, quick_replies)
                     .await
-                    // F2: どのユーザ/イベントの返信が失敗したか webhook_handler の error ログで
-                    // 分かるようにする。reply_token は全文ではなく先頭 8 文字+長さのみ
-                    // （Stage 2 レビュー指摘: reply_token_log_fragment のコメント参照）。
                     .with_context(|| {
-                        format!(
-                            "send line reply user_id={user_id} {}",
-                            reply_token_log_fragment(&reply_token)
-                        )
+                        format!("send line reply {}", reply_token_log_fragment(&reply_token))
                     });
 
             // design doc §6 手順4 / handle_event の doc comment 参照: LINE 返信が成功した
@@ -1790,7 +1774,7 @@ async fn handle_event(state: &AppState, event: &WebhookEvent) -> Result<()> {
                 .await
                 .with_context(|| {
                     format!(
-                        "send line reply (reset_case) user_id={user_id} {}",
+                        "send line reply (reset_case) {}",
                         reply_token_log_fragment(&reply_token)
                     )
                 })
@@ -1808,15 +1792,13 @@ async fn handle_event(state: &AppState, event: &WebhookEvent) -> Result<()> {
 /// 「フォールバック文を返す」という具体的なフォールバック動作を持つため、
 /// エラーとして扱うより「材料が無かった」という状態として扱う方が呼び出し側の分岐が単純になる。
 ///
-/// **F2**: すべてのログに `user_id` を含める（どの利用者の会話が壊れているか特定できるように
-/// する）。非 200 の warn には応答生成 API が返したエラーボディ（先頭 500 字。こちらの API が
-/// 生成したエラーメッセージであり秘密情報を含まない）も含める。
 async fn call_answer_api(
     state: &AppState,
     user_id: &str,
     message: &str,
     case_id: Option<String>,
     history: &VecDeque<(Role, String)>,
+    reply_token: &str,
 ) -> Option<AnswerApiResponse> {
     let history_entries: Vec<AnswerApiHistoryEntry> = history
         .iter()
@@ -1835,7 +1817,7 @@ async fn call_answer_api(
         Ok(b) => b,
         Err(err) => {
             tracing::error!(
-                user_id,
+                visitor = %hash_line_user_id(user_id),
                 error = ?err,
                 "line webhook: failed to serialize answer api request"
             );
@@ -1843,10 +1825,27 @@ async fn call_answer_api(
         }
     };
 
-    let response = match state
-        .http
-        .post(&state.answer_api_url)
-        .header("authorization", format!("Bearer {}", state.answer_api_key))
+    let post = match state.answer_api.post(&state.http).await {
+        Ok(post) => post,
+        Err(_) => {
+            tracing::warn!("line_adapter WARN: failed to authenticate to answer API");
+            return None;
+        }
+    };
+    if let Some(project) = &state.usage_project {
+        if cs_support_mcp::usage::record(
+            project,
+            cs_support_mcp::usage::ReplyChannel::Line,
+            reply_token,
+        )
+        .is_err()
+        {
+            tracing::error!("line_adapter ERROR: failed to record usage");
+            return None;
+        }
+    }
+    let response = match post
+        .bearer_auth(&state.answer_api_key)
         .header("content-type", "application/json")
         .body(body)
         .send()
@@ -1855,7 +1854,7 @@ async fn call_answer_api(
         Ok(r) => r,
         Err(err) => {
             tracing::warn!(
-                user_id,
+                visitor = %hash_line_user_id(user_id),
                 error = ?err,
                 "line webhook: answer api call failed (network/timeout); falling back to the \
                  fixed reply"
@@ -1869,7 +1868,7 @@ async fn call_answer_api(
         Ok(t) => t,
         Err(err) => {
             tracing::error!(
-                user_id,
+                visitor = %hash_line_user_id(user_id),
                 error = ?err,
                 "line webhook: failed to read answer api response body"
             );
@@ -1878,9 +1877,8 @@ async fn call_answer_api(
     };
     if !status.is_success() {
         tracing::warn!(
-            user_id,
+            visitor = %hash_line_user_id(user_id),
             %status,
-            response_body = %truncate_chars(&text, 500),
             "line webhook: answer api returned a non-success status; falling back to the fixed \
              reply"
         );
@@ -1890,7 +1888,7 @@ async fn call_answer_api(
         Ok(resp) => Some(resp),
         Err(err) => {
             tracing::error!(
-                user_id,
+                visitor = %hash_line_user_id(user_id),
                 error = ?err,
                 "line webhook: answer api returned 200 but the body failed to parse as the \
                  expected {{reply_text, case_id, product_cards?}} shape"
@@ -1964,25 +1962,7 @@ async fn send_line_reply(
 
     let status = response.status();
     if !status.is_success() {
-        // 本文読み取り自体が失敗した場合（コネクション切断等）を空文字列へ握りつぶさず、
-        // 読み取り失敗の事実をログとエラーメッセージの両方に残す。空文字列のままだと
-        // 「LINE が空のエラーボディを返した」のか「読み取りに失敗した」のか運用者が
-        // 区別できない。
-        let body_text = match response.text().await {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::warn!(
-                    error = ?err,
-                    %status,
-                    flex_bubbles,
-                    "line webhook: failed to read the line reply api's non-success response body"
-                );
-                "<failed to read response body>".to_string()
-            }
-        };
-        anyhow::bail!(
-            "line reply api returned {status} (flex_bubbles={flex_bubbles}): {body_text}"
-        );
+        anyhow::bail!("failed to send LINE reply: status={status} flex_bubbles={flex_bubbles}");
     }
     Ok(())
 }
@@ -2194,7 +2174,7 @@ async fn start_loading_indicator(state: &AppState, user_id: &str) {
         Ok(r) => r,
         Err(err) => {
             tracing::warn!(
-                user_id,
+                visitor = %hash_line_user_id(user_id),
                 error = ?err,
                 "line webhook: chat loading api call failed (network/timeout); continuing \
                  without the loading indicator"
@@ -2206,7 +2186,7 @@ async fn start_loading_indicator(state: &AppState, user_id: &str) {
     let status = response.status();
     if !status.is_success() {
         tracing::warn!(
-            user_id,
+            visitor = %hash_line_user_id(user_id),
             %status,
             "line webhook: chat loading api returned a non-success status; continuing without \
              the loading indicator"
@@ -2324,7 +2304,13 @@ async fn main() -> Result<()> {
     let channel_secret = require_env("LINE_CHANNEL_SECRET")?;
     let channel_access_token = require_env("LINE_CHANNEL_ACCESS_TOKEN")?;
     let answer_api_url = require_env("CS_ANSWER_API_URL")?;
-    validate_answer_api_url(&answer_api_url)?;
+    let usage_project = answer_api::project_id(&answer_api_url);
+    anyhow::ensure!(
+        env::var_os("K_SERVICE").is_none() || usage_project.is_some(),
+        "invalid Cloud Run answer API URL: missing project id"
+    );
+    let answer_api =
+        answer_api::AnswerApi::new(answer_api_url, env::var("CS_ANSWER_API_CLOUD_RUN_IAM"))?;
     let answer_api_key = require_env("CS_ANSWER_API_KEY")?;
     let fallback_text = resolve_optional_text_env(
         env::var("CS_LINE_FALLBACK_TEXT").ok(),
@@ -2340,7 +2326,7 @@ async fn main() -> Result<()> {
     validate_reset_label(&reset_label)?;
 
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(50))
+        .timeout(answer_api::ANSWER_API_TIMEOUT)
         // このクライアントが叩く先は応答生成 API と LINE Reply API の 2 つだけで、どちらも
         // redirect を返す正当な理由が無い。既定（最大 10 回追従）のままだと、
         // `validate_answer_api_url` が起動時に強制した `https://` 境界を、応答生成 API が
@@ -2355,7 +2341,8 @@ async fn main() -> Result<()> {
     let state: AppState = Arc::new(AppStateInner {
         channel_secret,
         channel_access_token,
-        answer_api_url,
+        answer_api,
+        usage_project,
         answer_api_key,
         fallback_text,
         nontext_text,
@@ -5014,7 +5001,8 @@ mod tests {
         Arc::new(AppStateInner {
             channel_secret: "test-channel-secret".to_string(),
             channel_access_token: "test-channel-access-token".to_string(),
-            answer_api_url,
+            answer_api: answer_api::AnswerApi::Agent(answer_api_url),
+            usage_project: Some("fixture-project".to_owned()),
             answer_api_key: "test-answer-api-key".to_string(),
             fallback_text: DEFAULT_FALLBACK_TEXT.to_string(),
             nontext_text: DEFAULT_NONTEXT_TEXT.to_string(),
@@ -5950,29 +5938,15 @@ mod tests {
         assert!(validate_answer_api_url("http://localhost-evil.com/reply").is_err());
     }
 
-    // ---- reply_token_log_fragment（Stage 2 レビュー指摘: ログへ全文を出さない） ----
-
     #[test]
-    fn reply_token_log_fragment_shows_only_the_first_8_chars_and_the_length() {
-        let full = "0f3779fba3b349968c5d07db31eabf65";
-        let fragment = reply_token_log_fragment(full);
-        assert_eq!(
-            fragment,
-            format!(
-                "reply_token_prefix=0f3779fb reply_token_len={}",
-                full.chars().count()
-            )
-        );
-        assert!(
-            !fragment.contains(full),
-            "the full reply_token must not appear in the log fragment: {fragment}"
-        );
-    }
-
-    #[test]
-    fn reply_token_log_fragment_does_not_panic_on_a_token_shorter_than_the_prefix() {
-        let fragment = reply_token_log_fragment("ab");
-        assert_eq!(fragment, "reply_token_prefix=ab reply_token_len=2");
+    fn reply_receipts_do_not_expose_even_short_tokens() {
+        let full = uuid::Uuid::new_v4().to_string();
+        for token in [full.as_str(), "short-token"] {
+            let receipt = reply_token_log_fragment(token);
+            assert_eq!(receipt, reply_token_log_fragment(token));
+            assert!(!receipt.contains(&token[..8]));
+            assert!(receipt.starts_with("reply_receipt="));
+        }
     }
 
     // ---- resolve_optional_text_env ----

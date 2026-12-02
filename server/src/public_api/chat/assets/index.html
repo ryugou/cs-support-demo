@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex,nofollow">
+  <title>お問い合わせチャット</title>
+  <link rel="stylesheet" href="/chat.css">
+  <script src="/chat.js" defer></script>
+</head>
+<body>
+  <header><div class="bar">
+    <span class="mark" aria-hidden="true"><span class="glyph">◌</span><img id="logo" alt="" hidden referrerpolicy="no-referrer"></span>
+    <span id="brand">お問い合わせ</span>
+    <button id="reset" type="button" hidden>新しい相談</button>
+  </div></header>
+  <main>
+    <section id="welcome" aria-labelledby="welcome-title">
+      <h1 id="welcome-title">どんなことを<br>ご相談ですか？</h1>
+      <p>知りたいことを、いつもの言葉でお書きください。</p>
+      <div id="suggestions" class="actions">
+        <button type="button" disabled>商品の選び方を相談したい</button>
+        <button type="button" disabled>使い方を知りたい</button>
+      </div>
+    </section>
+    <section id="thread" aria-label="会話" role="log" aria-live="polite" aria-relevant="additions"></section>
+  </main>
+  <footer><div class="composer">
+    <p id="status" role="status">接続しています…</p>
+    <button id="retry" class="action" type="button" hidden>もう一度試す</button>
+    <form id="form">
+      <label for="message" class="sr">質問を入力</label>
+      <textarea id="message" rows="2" maxlength="5000" placeholder="質問を入力…" disabled></textarea>
+      <button id="send" type="submit" disabled>送信 <span aria-hidden="true">↑</span></button>
+    </form>
+    <small>AI が回答します。個人情報の入力はお控えください。</small>
+    <noscript>チャットの利用には JavaScript を有効にしてください。</noscript>
+  </div></footer>
+</body>
+</html>

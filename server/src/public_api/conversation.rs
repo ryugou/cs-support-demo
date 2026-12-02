@@ -20,13 +20,15 @@ pub(super) struct Turn {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Input {
-    message: String,
-    end_user_id: String,
+    pub(super) message: String,
+    pub(super) end_user_id: String,
     #[serde(default, deserialize_with = "continuation")]
-    conversation_token: Option<String>,
+    pub(super) conversation_token: Option<String>,
 }
 
-fn continuation<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+pub(super) fn continuation<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
     String::deserialize(input).map(Some)
 }
 

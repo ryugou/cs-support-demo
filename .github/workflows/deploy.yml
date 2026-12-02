@@ -11,12 +11,13 @@ on:
   workflow_dispatch:
     inputs:
       job:
-        description: "手動実行する Job（recrawl=ingest_urtect 再クロール / rules=ingest_rules 業務データ再投入）"
+        description: "手動操作（recrawl は再クロール、rules は業務データ投入、marty-line は LINE 窓口の有効化・資格情報更新）"
         required: true
         type: choice
         options:
           - recrawl
           - rules
+          - marty-line
 
 # 同時に複数回デプロイ・Job 実行が走ると Cloud Run 側の状態が競合するため、
 # push / workflow_dispatch を問わず直列化する。実行中のデプロイを取り消すと
@@ -45,7 +46,7 @@ env:
   CS_SUPPORT_GOOGLE_OAUTH_CLIENT_ID: ${{ vars.CS_SUPPORT_GOOGLE_OAUTH_CLIENT_ID }}
   # CI が同一イメージ tag へ更新する対象。ここが唯一の正本で、CLAUDE.md の記述は
   # この 2 行に追従させる。リソースを増やしたらここに足す。
-  RUN_SERVICES: "cs-support-mcp cs-support-line homesec-advisor homesec-line"
+  RUN_SERVICES: "cs-support-mcp cs-support-line cs-support-line-prod homesec-advisor homesec-line"
   RUN_JOBS: "ingest-products ingest-rules ingest-urtect ingest-alarmcom merge-schema verify-alarmcom backfill-concept-keys ingest-homesec verify-deploy ingest-urtect-lp"
 
 jobs:
@@ -158,7 +159,8 @@ jobs:
         # `run:` ステップの既定動作（bash `-e` 相当）でそのままステップが失敗するため、
         # 途中の service で失敗した場合に後続を握りつぶして成功扱いにすることはない。
         run: |
-          for service in ${RUN_SERVICES}; do
+          line_services=$(gcloud run services list --project "$GCP_PROJECT_ID" --region "$RUN_REGION" --filter='metadata.labels.cs-support-adapter=line' --format='value(metadata.name)')
+          for service in ${RUN_SERVICES} ${line_services}; do
             echo "updating service: ${service}"
             gcloud run services update "${service}" \
               --project "${{ env.GCP_PROJECT_ID }}" \
@@ -177,6 +179,14 @@ jobs:
           REPLY_AGENTS: ${{ vars.REPLY_AGENTS || '[]' }}
           DEPLOY_IMAGE: ${{ steps.image.outputs.tag }}
         run: bash deploy/cloudrun/public_reply_api.sh
+
+      - name: Deploy hosted chats
+        if: vars.CHAT_AGENTS != '' && vars.CHAT_AGENTS != '[]'
+        env:
+          CHAT_AGENTS: ${{ vars.CHAT_AGENTS }}
+          REPLY_AGENTS: ${{ vars.REPLY_AGENTS || '[]' }}
+          DEPLOY_IMAGE: ${{ steps.image.outputs.tag }}
+        run: bash deploy/cloudrun/chat_services.sh
 
   auto-ingest:
     # 既知の制約: この job は build-deploy（service デプロイ）の "後" に走る。
@@ -229,7 +239,7 @@ jobs:
             --wait
 
   manual-ingest:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.job != 'marty-line'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -263,3 +273,18 @@ jobs:
               exit 1
               ;;
           esac
+
+  activate-marty-line:
+    if: github.event_name == 'workflow_dispatch' && inputs.job == 'marty-line'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SA_EMAIL }}
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+      - env:
+          REPLY_AGENTS: ${{ vars.REPLY_AGENTS }}
+        run: bash deploy/cloudrun/line_service.sh

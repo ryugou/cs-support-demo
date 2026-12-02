@@ -6,8 +6,7 @@ trap 'rm -f "$directory/projects" "$directory/routes" "$directory/network" "$dir
 run_flags=(--project "$GCP_PROJECT_ID" --region "$RUN_REGION" --quiet)
 identity="run-public-api@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
 
-jq -er '. as $agents | ([{"project_id":"urtect","service":"cs-support-mcp"},{"project_id":"homesec","service":"homesec-advisor"}]
-  + ($agents | map({project_id, service:(.name+"-reply")})))[] | [.project_id,.service] | @tsv' <<<"$REPLY_AGENTS" > "$directory/projects"
+jq -ef deploy/cloudrun/agent_routes.jq <<< "$REPLY_AGENTS" | jq -er '.[] | [.project_id,.service] | @tsv' > "$directory/projects"
 while IFS=$'\t' read -r project service; do
   origin=$(gcloud run services describe "$service" "${run_flags[@]}" --format='value(status.url)')
   [[ $origin == https://*.run.app ]]

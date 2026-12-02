@@ -56,3 +56,34 @@ Content-Type: application/json
 新規窓口は従来どおり `REPLY_AGENTS` に登録します。デプロイは登録したサービスの URL を Cloud Run から取得し、公開 API の呼び出し権限をそのサービス単体に付与します。窓口側でも元のトークンを再照合します。エージェントのトークン再発行は[既存の手順](agent-registry-and-reply-tokens.md)を使います。
 
 公開サービスの会話鍵と登録情報の読み取り鍵はそれぞれ `public-api-conversation-key` と `public-api-registry-read` です。これらを更新する際は、新しい Secret バージョンを作り、[デプロイ定義](../../deploy/cloudrun/public_reply_api.sh)の参照を更新して反映します。新リビジョンへの切り替えを確認してから旧版を無効化します。会話鍵を切り替えた場合、サイトは古い会話トークンで 403 を受けた利用者の会話を新しく開始します。登録情報の読み取り鍵を切り替えた場合は、旧鍵を Punk Records でも失効させます。
+
+## 訪問者向けチャットと利用数
+
+各窓口の公開 URL をそのまま利用者に共有できます。ページを開くとその窓口専用の匿名セッションを発行します。相談を続けられるのは同じブラウザーの開いている画面です。会話をリセットするには「新しい相談」を選びます。公開 URL の閲覧には利用者のログインやリンク元の設定は不要です。
+
+### 外観の変更
+
+運用者は登録済みの窓口に対して次のジョブを実行します。タイトル、アクセント色、任意の HTTPS ロゴ画像をまとめて保存します。ロゴ URL を省略すると共通のチャットアイコンに戻ります。変更から最大 60 秒後にページを開き直すと新しい外観になります。
+
+```sh
+gcloud run jobs execute bootstrap-existing-agents \
+  --project "$GCP_PROJECT_ID" --region "$RUN_REGION" \
+  --args="set-chat-theme,--project-id,$AGENT_PROJECT_ID,--title,$CHAT_TITLE,--accent-color,$CHAT_ACCENT" --wait
+```
+
+ロゴを指定するときは同じ引数に `--logo-url,https://example.org/logo.png` を加えます。カンマを含む値を使う場合は gcloud のリスト区切り文字を変更してください。
+
+### 日別集計
+
+UI、LINE、公開 API が応答生成のために受け付けた発話を、窓口別に集計します。重複排除には受付 ID のハッシュを使用します。ページの閲覧、入力エラー、利用上限による拒否、LINE のスタンプや空の Webhook は件数に含まれません。受け付けた後に生成や配信が失敗した発話は受付数に含まれます。集計に質問本文、参照元 URL、LINE ユーザー ID は保存しません。
+
+```sh
+export REPLY_AGENTS="$(gh variable get REPLY_AGENTS)"
+GCP_PROJECT_ID=sivira-cs-support bash deploy/cloudrun/reply_usage.sh YYYY-MM-DD
+```
+
+日付は UTC です。Cloud Monitoring の `logging.googleapis.com/user/agent_reply_accepted` でも `project_id` と `channel` ごとの受付イベントを確認できます。同じ日の再送をまとめる場合は上の日別集計を使います。各 UI の受付上限は 1 セッション毎分 5 件、1 窓口毎分 12 件・1 日 300 件です。公開 API には独立した利用枠があります。
+
+### Marty Golf の LINE 開通
+
+公式アカウントで Messaging API を有効にして、チャネルシークレットとチャネルアクセストークンをそれぞれ Secret Manager の `marty-line-channel-secret` と `marty-line-channel-access-token` に登録します。既存の応答トークンをそのまま使います。`Deploy Cloud Run` の手動操作 `marty-line` は両方の Secret が利用可能になってから、稼働中の Marty と同じイメージの `line_adapter` を起動します。Webhook URL に `https://marty-line-235108918288.asia-northeast1.run.app/line/webhook` を設定し、LINE Developers の検証と実際のトークで確認します。

@@ -16,11 +16,13 @@ mod owner;
 mod registration;
 #[cfg(test)]
 mod tests;
+mod theme;
 mod token;
 
 pub use access::{read_access_token, RuntimeClients, ACCESS_TOKEN_ENV, ACCESS_TOKEN_FILE_ENV};
 pub use bootstrap::{BootstrapChange, BootstrappedAgent, ExistingAgentsBootstrap};
 pub use registration::NewAgent;
+pub use theme::ChatTheme;
 pub use token::ExistingReplyKey;
 
 /// Name of the vegapunk schema that stores owner users and agents.

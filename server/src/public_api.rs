@@ -1,4 +1,5 @@
 mod admission;
+mod chat;
 mod cloud;
 mod conversation;
 mod quota;
@@ -12,9 +13,9 @@ use anyhow::{ensure, Context, Result};
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
 use tokio::sync::Semaphore;
 use url::Url;
@@ -23,9 +24,11 @@ use uuid::Uuid;
 use self::admission::Admission;
 use self::cloud::Cloud;
 use self::conversation::Input;
-use crate::agent::{AgentRegistry, ExistingReplyKey, ReplyAuthError};
+use crate::agent::{Agent, AgentRegistry, ChatTheme, ExistingReplyKey, ReplyAuthError};
 use crate::api::extract_bearer_token;
+use crate::cloud_run::is_cloud_run_https_url;
 use crate::oauth::signing::SigningKey;
+use crate::usage::{self, ReplyChannel};
 use crate::vegapunk::{GrpcLimits, VegapunkClient};
 
 const BODY_LIMIT: usize = 128 * 1024;
@@ -109,11 +112,7 @@ fn routes(input: &str) -> Result<HashMap<String, Route>> {
         );
         let url = Url::parse(&entry.url).context("invalid public API upstream")?;
         ensure!(
-            url.scheme() == "https"
-                && url.port().is_none()
-                && url
-                    .host_str()
-                    .is_some_and(|host| host.ends_with(".run.app"))
+            is_cloud_run_https_url(&url)
                 && url.origin().ascii_serialization() == entry.url
                 && origins.insert(entry.url),
             "invalid public API upstream: expected a unique Cloud Run HTTPS origin"
@@ -147,7 +146,7 @@ fn presented(headers: &HeaderMap) -> Result<&str, Problem> {
 }
 
 impl Gateway {
-    async fn authorize(&self, token: &str, project: &str) -> Result<&Route, Problem> {
+    async fn authorize(&self, token: &str, project: &str) -> Result<(&Route, Agent), Problem> {
         let route =
             self.routes
                 .get(project)
@@ -155,7 +154,8 @@ impl Gateway {
         let key = ExistingReplyKey::from_secret(token)
             .map_err(|_| Problem(StatusCode::UNAUTHORIZED, "unauthorized", None))?;
         let _permit = route.admission.lookup(key.hash())?;
-        self.registry
+        let agent = self
+            .registry
             .authorize_reply_hash(key.hash(), project)
             .await
             .map_err(|err| match err {
@@ -166,8 +166,27 @@ impl Gateway {
                 ReplyAuthError::Unavailable(_) => Problem::unavailable("registry"),
             })?;
         route.admission.verified(key.hash())?;
-        Ok(route)
+        Ok((route, agent))
     }
+}
+
+async fn theme(
+    State(gateway): State<Arc<Gateway>>,
+    Path(project): Path<String>,
+    req: Request,
+) -> Result<Json<ChatTheme>, Problem> {
+    if req.uri().query().is_some() || req.headers().contains_key(header::ORIGIN) {
+        return Err(Problem::invalid());
+    }
+    let (_, agent) = gateway
+        .authorize(presented(req.headers())?, &project)
+        .await?;
+    gateway
+        .registry
+        .chat_theme(&project, &agent.display_name)
+        .await
+        .map(Json)
+        .map_err(|_| Problem::unavailable("theme"))
 }
 
 async fn reply(
@@ -179,16 +198,32 @@ async fn reply(
         return Err(Problem::invalid());
     }
     let token = presented(req.headers())?.to_owned();
-    let route = gateway.authorize(&token, &project).await?;
-    let mut keys = req.headers().get_all("idempotency-key").iter();
-    let request_id = keys
-        .next()
+    let (route, _) = gateway.authorize(&token, &project).await?;
+    let id = request_id(req.headers())?.to_owned();
+    let delivery = Delivery {
+        project: &project,
+        origin: &route.origin,
+        slots: &route.slots,
+        token: &token,
+        cloud: &gateway.cloud,
+        key: &gateway.key,
+    };
+    delivery
+        .send(json_input(req).await?, &id, ReplyChannel::Api)
+        .await
+}
+
+fn request_id(headers: &HeaderMap) -> Result<&str, Problem> {
+    let mut keys = headers.get_all("idempotency-key").iter();
+    keys.next()
         .filter(|_| keys.next().is_none())
         .and_then(|v| v.to_str().ok())
         .filter(|v| canonical_uuid(v))
-        .ok_or(Problem::invalid())?
-        .to_owned();
-    let Json(input) = tokio::time::timeout(BODY_TIMEOUT, Json::<Input>::from_request(req, &()))
+        .ok_or(Problem::invalid())
+}
+
+async fn json_input<T: DeserializeOwned>(req: Request) -> Result<T, Problem> {
+    let Json(input) = tokio::time::timeout(BODY_TIMEOUT, Json::<T>::from_request(req, &()))
         .await
         .map_err(|_| Problem(StatusCode::REQUEST_TIMEOUT, "request_timeout", None))?
         .map_err(|err| match err.status() {
@@ -202,21 +237,51 @@ async fn reply(
             ),
             _ => Problem::invalid(),
         })?;
-    let now = chrono::Utc::now().timestamp();
-    let (request, turn) = input.prepare(&project, &request_id, &gateway.key, now)?;
-    let _slot = route.slots.try_acquire().map_err(|_| Problem::limited(1))?;
-    gateway.cloud.reserve(&project, &turn, now).await?;
-    let result = gateway
-        .cloud
-        .reply(&route.origin, &project, &token, &request)
-        .await?;
-    conversation::finish(request, result, &project, &gateway.key, now).map(Json)
+    Ok(input)
+}
+
+struct Delivery<'a> {
+    project: &'a str,
+    origin: &'a Url,
+    token: &'a str,
+    key: &'a SigningKey,
+    cloud: &'a Cloud,
+    slots: &'a Semaphore,
+}
+
+impl Delivery<'_> {
+    async fn send(
+        &self,
+        input: Input,
+        id: &str,
+        channel: ReplyChannel,
+    ) -> Result<Json<conversation::Output>, Problem> {
+        let now = chrono::Utc::now().timestamp();
+        let (request, turn) = input.prepare(self.project, id, self.key, now)?;
+        let _slot = self.slots.try_acquire().map_err(|_| Problem::limited(1))?;
+        let visitor = if matches!(channel, ReplyChannel::Ui) {
+            request.end_user_id.as_deref()
+        } else {
+            None
+        };
+        self.cloud
+            .reserve(self.project, &turn, now, visitor)
+            .await?;
+        usage::record(self.project, channel, &turn.request)
+            .map_err(|_| Problem::unavailable("usage"))?;
+        let result = self
+            .cloud
+            .reply(self.origin, self.project, self.token, &request)
+            .await?;
+        conversation::finish(request, result, self.project, self.key, now).map(Json)
+    }
 }
 
 fn router(gateway: Gateway) -> Router {
     use tower_http::set_header::SetResponseHeaderLayer;
     Router::new()
         .route("/v1/projects/{project_id}/reply", post(reply))
+        .route("/v1/projects/{project_id}/chat-theme", get(theme))
         .fallback(|| async { Problem(StatusCode::NOT_FOUND, "not_found", None) })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(SetResponseHeaderLayer::overriding(
@@ -236,8 +301,6 @@ fn router(gateway: Gateway) -> Router {
 /// Returns an error if configuration, listener startup or serving fails.
 pub async fn serve() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
-    let setting =
-        |name: &str| env::var(name).with_context(|| format!("invalid setting \"{name}\": missing"));
     let routes = routes(&setting("PUBLIC_API_ROUTES")?)?;
     let key = SigningKey::from_secret(&setting("PUBLIC_API_CONVERSATION_KEY")?)
         .map_err(|_| anyhow::anyhow!("invalid conversation key: insufficient key material"))?;
@@ -261,12 +324,22 @@ pub async fn serve() -> Result<()> {
         routes,
         cloud,
     });
+    listen(app).await
+}
+
+fn setting(name: &str) -> Result<String> {
+    env::var(name).with_context(|| format!("invalid setting \"{name}\": missing"))
+}
+
+async fn listen(app: Router) -> Result<()> {
     let port: u16 = setting("PORT")?.parse().context("invalid port")?;
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     axum::serve(listener, app)
         .await
         .context("failed to serve public reply API")
 }
+
+pub use chat::serve_chat;
 
 #[cfg(test)]
 mod tests;
